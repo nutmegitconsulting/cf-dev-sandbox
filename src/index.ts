@@ -19,7 +19,7 @@
  * is a service binding, and the binding owner decides the key. With SANDBOX_TOKEN set, every request
  * must also carry it as a bearer token, for deployments that add a route.
  */
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import {
   CHECK_INTERVAL_MS,
   CHECKPOINT_INTERVAL_MS,
@@ -33,13 +33,18 @@ import {
   PTY_ACTIVITY_WRITE_MS,
   PTY_DEFAULT_CWD,
   clampTimeout,
+  codeIdleLimitMs,
   decodeCapped,
   keepaliveDue,
+  leaseView,
+  nextLease,
+  parseLeaseHours,
   ptyControl,
   ptyCwd,
   ptySize,
   sameSecret,
   validKey,
+  wakeBlockReason,
 } from "./schedule";
 
 export interface Env {
@@ -52,6 +57,12 @@ export interface Env {
   SANDBOX_INSTANCE?: string;
   /** Optional Workers VPC Service binding for a private inference endpoint. */
   LOCAL_INFERENCE?: Fetcher;
+  /** Optional Service binding to cf-ai-proxy for curated AI Gateway access. */
+  AI_PROXY?: Fetcher;
+  /** Intercepted HTTPS hostname for AI_PROXY (default cf-aig-proxy.dev). */
+  AI_PROXY_HOSTNAME?: string;
+  /** Optional idle timeout in minutes when VS Code is active (default 20). */
+  CODE_IDLE_MINUTES?: string;
 }
 
 /**
@@ -60,6 +71,76 @@ export interface Env {
  * binding, which carries the real host/port.
  */
 const LOCAL_INFERENCE_INTERNAL_HOST = "local-inference.internal";
+const DEFAULT_AI_PROXY_HOSTNAME = "cf-aig-proxy.dev";
+const SANDBOX_CTL_INTERNAL_HOST = "sandbox-ctl.internal";
+const CODE_PORT = 3000;
+const OPENVSCODE_SERVER_VERSION = "openvscode-server-v1.109.5";
+const OPENVSCODE_TARBALL_URL = `https://github.com/gitpod-io/openvscode-server/releases/download/${OPENVSCODE_SERVER_VERSION}/${OPENVSCODE_SERVER_VERSION}-linux-x64.tar.gz`;
+
+export interface AiProxyGatewayProps {
+  sub: string;
+}
+
+/**
+ * Outbound HTTP intercept gateway for `http://ai.internal/v1` from inside DevSandbox.
+ * Strips container-supplied auth/identity headers and stamps verified `X-AF-User` and `X-AF-Surface: vscode`.
+ */
+export class AiProxyGateway extends WorkerEntrypoint<Env, AiProxyGatewayProps> {
+  async fetch(request: Request): Promise<Response> {
+    if (!this.env.AI_PROXY) {
+      return json({ error: "AI_PROXY is not bound" }, 503);
+    }
+    const headers = new Headers(request.headers);
+    headers.delete("Authorization");
+    headers.delete("X-AF-User");
+    headers.delete("X-AF-Surface");
+    headers.delete("CF-Access-Client-Id");
+    headers.delete("CF-Access-Client-Secret");
+    headers.delete("Cf-Access-Jwt-Assertion");
+    headers.set("X-AF-User", this.ctx.props.sub);
+    headers.set("X-AF-Surface", "vscode");
+    return this.env.AI_PROXY.fetch(new Request(request, { headers }));
+  }
+}
+
+export interface SandboxControlGatewayProps {
+  sandboxKey: string;
+}
+
+const SANDBOX_CTL_ROUTES = new Map<string, string>([
+  ["/__af/code/status", "/status"],
+  ["/__af/code/activity", "/code/activity"],
+  ["/__af/code/lease", "/code/lease"],
+  ["/__af/code/stop", "/code/stop"],
+  ["/__af/code/wake", "/code/wake"],
+]);
+
+/**
+ * Outbound HTTP intercept gateway for `http://sandbox-ctl.internal` from inside DevSandbox.
+ * Allows the in-container `af-sandbox-ttl` VS Code extension to reach this sandbox's DO
+ * control endpoints without Cloudflare Access cookies.
+ */
+export class SandboxControlGateway extends WorkerEntrypoint<Env, SandboxControlGatewayProps> {
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const mappedPath = SANDBOX_CTL_ROUTES.get(url.pathname);
+    if (!mappedPath) {
+      return json({ error: "not found" }, 404);
+    }
+    const targetUrl = new URL(url.toString());
+    targetUrl.pathname = mappedPath;
+    const headers = new Headers(request.headers);
+    headers.set("X-Sandbox-Key", this.ctx.props.sandboxKey);
+    return this.env.DEV_SANDBOX.getByName(this.ctx.props.sandboxKey).fetch(
+      new Request(targetUrl.toString(), {
+        method: request.method,
+        headers,
+        body: request.body,
+        ...(request.body ? { duplex: "half" } : {}),
+      } as RequestInit),
+    );
+  }
+}
 
 /** Durable Object storage. Times are epoch milliseconds. */
 interface State {
@@ -69,8 +150,18 @@ interface State {
   /** When the files on disk last matched the snapshot (saved, or restored). */
   savedAt?: number;
   lastActivity?: number;
+  lastCodeActivity?: number;
   /** Set while a keep-alive wake is running: stop at this time unless someone used it. */
   keepaliveUntil?: number;
+  /** Epoch ms when a manual keep-awake lease expires. */
+  leaseUntil?: number;
+  lastTapAt?: number;
+  /** True after an idle or user stop: background/WS requests cannot auto-wake. */
+  parked?: boolean;
+  /** True once openvscode-server has been started in the current container instance. */
+  codeRunning?: boolean;
+  /** Sandbox key (from X-Sandbox-Key) used as X-AF-User for ai.internal. */
+  sandboxKey?: string;
 }
 
 const json = (body: unknown, status = 200) => Response.json(body, { status });
@@ -127,6 +218,8 @@ export class DevSandbox extends DurableObject<Env> {
       void ctx.blockConcurrencyWhile(async () => {
         await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
         await this.registerLocalInferenceIntercept();
+        await this.registerAiProxyIntercept();
+        await this.registerSandboxControlIntercept();
       });
     }
   }
@@ -152,9 +245,82 @@ export class DevSandbox extends DurableObject<Env> {
     }
   }
 
+  private get aiProxyHostname(): string {
+    return (this.env.AI_PROXY_HOSTNAME || DEFAULT_AI_PROXY_HOSTNAME).trim() || DEFAULT_AI_PROXY_HOSTNAME;
+  }
+
+  /**
+   * Registers the HTTPS outbound intercept for `AI_PROXY_HOSTNAME` (default `cf-aig-proxy.dev`),
+   * routing through `AiProxyGateway` so `X-AF-User` and `X-AF-Surface: vscode` are stamped
+   * outside the container. Must be registered before `container.start()`. Fail-soft.
+   */
+  private async registerAiProxyIntercept(): Promise<void> {
+    if (!this.env.AI_PROXY) return;
+    const container = this.ctx.container;
+    if (!container || typeof container.interceptOutboundHttps !== "function") {
+      console.warn("[cf-dev-sandbox] container HTTPS intercept surface unavailable");
+      return;
+    }
+    try {
+      const s = await this.state();
+      const sub = s.sandboxKey || this.ctx.id?.name || "sandbox";
+      const exportsObj = (
+        this.ctx as unknown as {
+          exports?: { AiProxyGateway?: (opts: { props: AiProxyGatewayProps }) => Fetcher };
+        }
+      ).exports;
+      const target = exportsObj?.AiProxyGateway
+        ? exportsObj.AiProxyGateway({ props: { sub } })
+        : this.env.AI_PROXY;
+      await container.interceptOutboundHttps(this.aiProxyHostname, target);
+    } catch (err) {
+      console.warn(`[cf-dev-sandbox] ai proxy intercept failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
+   * Registers the outbound intercept for `sandbox-ctl.internal`, routing `af-sandbox-ttl`
+   * extension requests back to this Durable Object's control endpoints. Fail-soft.
+   */
+  private async registerSandboxControlIntercept(): Promise<void> {
+    const container = this.ctx.container;
+    if (!container || typeof container.interceptOutboundHttp !== "function") {
+      return;
+    }
+    try {
+      const s = await this.state();
+      const sandboxKey = s.sandboxKey || this.ctx.id?.name;
+      if (!sandboxKey) return;
+      const exportsObj = (
+        this.ctx as unknown as {
+          exports?: { SandboxControlGateway?: (opts: { props: SandboxControlGatewayProps }) => Fetcher };
+        }
+      ).exports;
+      if (!exportsObj?.SandboxControlGateway) return;
+      await container.interceptOutboundHttp(
+        SANDBOX_CTL_INTERNAL_HOST,
+        exportsObj.SandboxControlGateway({ props: { sandboxKey } }),
+      );
+    } catch (err) {
+      console.warn(
+        `[cf-dev-sandbox] sandbox control intercept failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   private async state(): Promise<State> {
-    const entries = await this.ctx.storage.get<number | string>([
-      "snapshotId", "snapshotAnchor", "savedAt", "lastActivity", "keepaliveUntil",
+    const entries = await this.ctx.storage.get<number | string | boolean>([
+      "snapshotId",
+      "snapshotAnchor",
+      "savedAt",
+      "lastActivity",
+      "lastCodeActivity",
+      "keepaliveUntil",
+      "leaseUntil",
+      "lastTapAt",
+      "parked",
+      "codeRunning",
+      "sandboxKey",
     ]);
     return Object.fromEntries(entries) as State;
   }
@@ -178,6 +344,25 @@ export class DevSandbox extends DurableObject<Env> {
     if (current === null || current > at) await this.ctx.storage.setAlarm(at);
   }
 
+  /**
+   * Refreshes the system CA trust store from Cloudflare's ephemeral outbound-HTTPS CA mount
+   * on every boot/restore (snapshots persist /usr/local/share/ca-certificates/). Fail-soft.
+   */
+  private async trustCloudflareCa(): Promise<void> {
+    const container = this.ctx.container;
+    if (!container || typeof container.exec !== "function") return;
+    try {
+      const proc = await container.exec([
+        "sh",
+        "-c",
+        "[ -x /usr/local/bin/trust-cf-ca.sh ] && /usr/local/bin/trust-cf-ca.sh || true",
+      ]);
+      await proc.output();
+    } catch (err) {
+      console.warn(`[cf-dev-sandbox] trust-cf-ca failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   // --- lifecycle ---------------------------------------------------------------------------------
   /** Start the instance from the snapshot, or from the image when there is none. */
   private async boot(): Promise<void> {
@@ -185,6 +370,10 @@ export class DevSandbox extends DurableObject<Env> {
     if (container.running) return;
     const { snapshotId } = await this.state();
     const now = Date.now();
+    // Register outbound intercepts (especially interceptOutboundHttps) BEFORE container.start().
+    await this.registerLocalInferenceIntercept();
+    await this.registerAiProxyIntercept();
+    await this.registerSandboxControlIntercept();
     container.start({
       ...(snapshotId ? { containerSnapshot: { id: snapshotId } } : { image: container.images.sandbox }),
       entrypoint: ["sleep", "infinity"],
@@ -192,23 +381,98 @@ export class DevSandbox extends DurableObject<Env> {
       instance: (this.env.SANDBOX_INSTANCE || "lite") as Instance,
     });
     // A restore resets the snapshot's 30 days. With no snapshot, nothing is on disk worth saving yet.
-    await this.ctx.storage.put(snapshotId ? { snapshotAnchor: now, savedAt: now } : { savedAt: now });
+    await this.ctx.storage.put(
+      snapshotId ? { snapshotAnchor: now, savedAt: now, codeRunning: false } : { savedAt: now, codeRunning: false },
+    );
     await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
-    await this.registerLocalInferenceIntercept();
+    await this.trustCloudflareCa();
   }
 
   private async ensureRunning(): Promise<Container> {
     await this.exclusive(async () => {
       await this.boot();
-      // Real use ends a keep-alive wake: the sandbox now follows the idle rules.
+      // Real use ends a keep-alive wake and clears parked: the sandbox now follows the idle rules.
       await this.ctx.storage.delete("keepaliveUntil");
+      await this.ctx.storage.delete("parked");
       await this.container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
     });
     await this.alarmBy(Date.now() + CHECK_INTERVAL_MS);
     return this.container;
   }
 
+  /**
+   * Lazy-starts openvscode-server on port 3000, serialized via exclusive().
+   * Includes a one-time zero-data-loss fallback installer for older snapshots that predate
+   * /opt/openvscode-server in the container image.
+   */
+  private async ensureCodeServer(): Promise<Container> {
+    await this.exclusive(async () => {
+      await this.boot();
+      await this.ctx.storage.delete("keepaliveUntil");
+      await this.ctx.storage.delete("parked");
+      await this.container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+
+      const script = [
+        "set -euo pipefail",
+        "if [ ! -x /opt/openvscode-server/bin/openvscode-server ]; then",
+        "  mkdir -p /opt/openvscode-server /root/.openvscode-server/data/Machine",
+        `  curl -fsSL "${OPENVSCODE_TARBALL_URL}" | tar -xz -C /opt/openvscode-server --strip-components=1`,
+        "  test -x /opt/openvscode-server/bin/openvscode-server",
+        "  if [ ! -f /root/.openvscode-server/data/Machine/settings.json ]; then",
+        `    printf '{\\n  "search.exclude": { "**/.secrets/**": true, "**/node_modules/**": true },\\n  "files.watcherExclude": { "**/.secrets/**": true, "**/node_modules/**": true }\\n}\\n' > /root/.openvscode-server/data/Machine/settings.json`,
+        "  fi",
+        "  if [ ! -f /etc/profile.d/ai-proxy.sh ]; then",
+        `    printf 'export OPENAI_BASE_URL=https://${this.aiProxyHostname}/v1\\nexport OPENAI_API_KEY=sandbox-proxy\\n' > /etc/profile.d/ai-proxy.sh`,
+        "  fi",
+        "fi",
+        `check_port() { node -e "require('net').connect(${CODE_PORT},'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))" 2>/dev/null; }`,
+        "if ! check_port; then",
+        `  export AF_SANDBOX_RELAY_URL="http://${SANDBOX_CTL_INTERNAL_HOST}"`,
+        `  export AI_PROXY_HOSTNAME="${this.aiProxyHostname}"`,
+        `  export NODE_EXTRA_CA_CERTS="/etc/cloudflare/certs/cloudflare-containers-ca.crt"`,
+        `  export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"`,
+        `  nohup /opt/openvscode-server/bin/openvscode-server --host 0.0.0.0 --port ${CODE_PORT} --without-connection-token --default-folder /workspace >/tmp/openvscode-server.log 2>&1 &`,
+        "  for i in $(seq 1 60); do",
+        "    if check_port; then exit 0; fi",
+        "    sleep 0.25",
+        "  done",
+        "  echo 'openvscode-server failed to listen on port 3000' >&2",
+        "  exit 1",
+        "fi",
+      ].join("\n");
+
+      const proc = await this.container.exec(["bash", "-lc", script]);
+      const output = await proc.output();
+      if (output.exitCode !== 0) {
+        const errText = new TextDecoder().decode(output.stderr).trim();
+        throw new Error(`failed to start openvscode-server: ${errText || `exit ${output.exitCode}`}`);
+      }
+
+      const now = Date.now();
+      const s = await this.state();
+      await this.ctx.storage.put({
+        codeRunning: true,
+        ...(s.lastActivity ? {} : { lastActivity: now }),
+        ...(s.lastCodeActivity ? {} : { lastCodeActivity: now }),
+      });
+    });
+    await this.alarmBy(Date.now() + CHECK_INTERVAL_MS);
+    return this.container;
+  }
+
   private async save(): Promise<void> {
+    if (typeof this.container.exec === "function") {
+      try {
+        const stopProc = await this.container.exec([
+          "sh",
+          "-c",
+          'if [ -S /var/run/docker.sock ]; then ids=$(/usr/bin/docker ps -q 2>/dev/null); [ -n "$ids" ] && /usr/bin/docker stop -t 5 $ids >/dev/null 2>&1 || true; fi',
+        ]);
+        await stopProc.output();
+      } catch {
+        // Best-effort: inner Docker may not be running.
+      }
+    }
     const startedAt = Date.now();
     const snapshot = await this.container.snapshotContainer({ name: "dev-sandbox" });
     await this.ctx.storage.put({ snapshotId: snapshot.id, snapshotAnchor: startedAt, savedAt: startedAt });
@@ -255,10 +519,32 @@ export class DevSandbox extends DurableObject<Env> {
       }
 
       const lastActivity = s.lastActivity ?? 0;
+      const lastCodeActivity = s.lastCodeActivity ?? 0;
+      const activityAt = s.codeRunning ? Math.max(lastCodeActivity, lastActivity) : lastActivity;
       const savedAt = s.savedAt ?? 0;
-      const changed = lastActivity > savedAt;
-      const idle = !this.inUse(now) && now - lastActivity > IDLE_LIMIT_MS;
+      const changed = activityAt > savedAt;
       const checkpoint = !this.inUse(now) && changed && now - savedAt > CHECKPOINT_INTERVAL_MS;
+
+      // Active manual keep-awake lease holds off idle sleep (no hard session cap).
+      if (s.leaseUntil && now < s.leaseUntil) {
+        if (checkpoint) {
+          try {
+            await this.save();
+          } catch (err) {
+            console.error(JSON.stringify({ event: "save.failed", error: String(err) }));
+          }
+        }
+        await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+        await this.ctx.storage.setAlarm(Math.min(s.leaseUntil, now + CHECK_INTERVAL_MS));
+        return;
+      }
+
+      if (s.leaseUntil && now >= s.leaseUntil) {
+        await this.ctx.storage.delete("leaseUntil");
+      }
+
+      const idleLimit = s.codeRunning ? codeIdleLimitMs(this.env.CODE_IDLE_MINUTES) : IDLE_LIMIT_MS;
+      const idle = !this.inUse(now) && now - activityAt > idleLimit;
 
       if ((idle && changed) || checkpoint) {
         try {
@@ -271,11 +557,16 @@ export class DevSandbox extends DurableObject<Env> {
           return;
         }
       }
-      // A command that arrived during the save keeps the instance running.
-      const usedDuringSave = this.inUse() || (await this.ctx.storage.get<number>("lastActivity")) !== s.lastActivity;
+      // A command or code activity that arrived during the save keeps the instance running.
+      const latestActivity = await this.ctx.storage.get<number>("lastActivity");
+      const latestCodeActivity = await this.ctx.storage.get<number>("lastCodeActivity");
+      const usedDuringSave =
+        this.inUse() || latestActivity !== s.lastActivity || latestCodeActivity !== s.lastCodeActivity;
       if (idle && !usedDuringSave) {
-        this.closePtys("the sandbox stopped after 10 minutes with no activity");
+        this.closePtys("the sandbox stopped after inactivity");
         await container.destroy("idle");
+        await this.ctx.storage.put({ parked: true, codeRunning: false });
+        await this.ctx.storage.delete("leaseUntil");
         await this.scheduleKeepalive();
         return;
       }
@@ -286,6 +577,20 @@ export class DevSandbox extends DurableObject<Env> {
 
   // --- endpoints ---------------------------------------------------------------------------------
   async fetch(request: Request): Promise<Response> {
+    const key = request.headers.get("X-Sandbox-Key");
+    if (key) {
+      const existing = await this.ctx.storage.get<string>("sandboxKey");
+      if (existing !== key) await this.ctx.storage.put("sandboxKey", key);
+    }
+
+    if (request.headers.get("X-Sandbox-Surface") === "code") {
+      try {
+        return await this.proxyCode(request);
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
     const { pathname } = new URL(request.url);
     try {
       if (pathname === "/exec" && request.method === "POST") return await this.exec(request);
@@ -293,10 +598,106 @@ export class DevSandbox extends DurableObject<Env> {
       if (pathname === "/status" && request.method === "GET") return await this.status();
       if (pathname === "/reset" && request.method === "POST") return await this.reset();
       if (pathname === "/pty" && request.method === "GET") return await this.pty(request);
+      if (pathname === "/code/activity" && request.method === "POST") return await this.codeActivity();
+      if (pathname === "/code/lease" && request.method === "GET") return await this.codeGetLease();
+      if (pathname === "/code/lease" && request.method === "POST") return await this.codeSetLease(request);
+      if (pathname === "/code/stop" && request.method === "POST") return await this.codeStop();
+      if (pathname === "/code/wake" && request.method === "POST") return await this.codeWake();
       return json({ error: "not found" }, 404);
     } catch (err) {
       return json({ error: err instanceof Error ? err.message : String(err) }, 500);
     }
+  }
+
+  private async proxyCode(request: Request): Promise<Response> {
+    const running = this.ctx.container?.running ?? false;
+    const s = await this.state();
+    const blocked = wakeBlockReason(running, Boolean(s.parked), request.headers.get("X-Sandbox-May-Start"));
+    if (blocked) {
+      return json({ state: blocked }, 503);
+    }
+    const container = await this.ensureCodeServer();
+    return container.getTcpPort(CODE_PORT).fetch(request);
+  }
+
+  private async codeActivity(): Promise<Response> {
+    const now = Date.now();
+    await this.ctx.storage.put({ lastActivity: now, lastCodeActivity: now });
+    await this.alarmBy(now + CHECK_INTERVAL_MS);
+    return json({ ok: true, last_activity: now });
+  }
+
+  private currentLeaseView(s: State, now = Date.now()) {
+    const codeActive = Boolean(this.ctx.container?.running && s.codeRunning);
+    const idleLimit = codeActive ? codeIdleLimitMs(this.env.CODE_IDLE_MINUTES) : IDLE_LIMIT_MS;
+    const idleAnchor = codeActive
+      ? Math.max(s.lastCodeActivity ?? 0, s.lastActivity ?? 0)
+      : (s.lastActivity ?? 0);
+    return leaseView({ leaseUntil: s.leaseUntil, lastTapAt: s.lastTapAt }, idleAnchor, idleLimit, now);
+  }
+
+  private async codeGetLease(): Promise<Response> {
+    const s = await this.state();
+    return json({
+      lease: this.currentLeaseView(s),
+      code_running: Boolean(this.ctx.container?.running && s.codeRunning),
+      parked: Boolean(s.parked),
+    });
+  }
+
+  private async codeSetLease(request: Request): Promise<Response> {
+    let body: { hours?: unknown };
+    try {
+      body = await request.json();
+    } catch {
+      return json({ error: "body must be JSON" }, 400);
+    }
+    const hours = parseLeaseHours(body.hours);
+    if (hours === null) {
+      return json({ error: "hours must be an integer between 1 and 10" }, 400);
+    }
+    const now = Date.now();
+    const lease = nextLease(hours, now);
+    await this.ctx.storage.put({
+      leaseUntil: lease.leaseUntil,
+      lastTapAt: lease.lastTapAt,
+      lastActivity: now,
+      lastCodeActivity: now,
+    });
+    await this.alarmBy(now + CHECK_INTERVAL_MS);
+    const s = await this.state();
+    return json({ ok: true, lease: this.currentLeaseView(s, now) });
+  }
+
+  private async codeStop(): Promise<Response> {
+    if (this.busy > 0) return json({ error: "a command is running" }, 409);
+    await this.exclusive(async () => {
+      if (this.container.running) {
+        await this.save();
+        this.closePtys("the sandbox was stopped");
+        await this.container.destroy("user-stop");
+      }
+      await this.ctx.storage.put({ parked: true, codeRunning: false });
+      await this.ctx.storage.delete("leaseUntil");
+      await this.ctx.storage.delete("keepaliveUntil");
+      await this.scheduleKeepalive();
+    });
+    return json({ ok: true, parked: true });
+  }
+
+  private async codeWake(): Promise<Response> {
+    const now = Date.now();
+    await this.ctx.storage.delete("parked");
+    await this.ensureCodeServer();
+    await this.ctx.storage.put({ lastActivity: now, lastCodeActivity: now });
+    const s = await this.state();
+    return json({
+      ok: true,
+      running: this.ctx.container?.running ?? false,
+      code_running: Boolean(s.codeRunning),
+      parked: false,
+      lease: this.currentLeaseView(s, now),
+    });
   }
 
   private async exec(request: Request): Promise<Response> {
@@ -460,8 +861,12 @@ export class DevSandbox extends DurableObject<Env> {
 
   private async status(): Promise<Response> {
     const s = await this.state();
+    const running = this.ctx.container?.running ?? false;
     return json({
-      running: this.ctx.container?.running ?? false,
+      running,
+      code_running: Boolean(running && s.codeRunning),
+      parked: Boolean(s.parked),
+      lease: this.currentLeaseView(s),
       snapshot: Boolean(s.snapshotId),
       snapshot_anchor: s.snapshotAnchor ?? null,
       keepalive_due: s.snapshotAnchor ? keepaliveDue(s.snapshotAnchor) : null,

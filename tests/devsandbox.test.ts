@@ -7,60 +7,162 @@ vi.mock("cloudflare:workers", () => {
       public env: unknown,
     ) {}
   }
-  return { DurableObject: MockDurableObject };
+  class MockWorkerEntrypoint {
+    constructor(
+      public ctx: unknown,
+      public env: unknown,
+    ) {}
+  }
+  return { DurableObject: MockDurableObject, WorkerEntrypoint: MockWorkerEntrypoint };
 });
 
-import { DevSandbox, type Env } from "../src/index";
+import { AiProxyGateway, DevSandbox, SandboxControlGateway } from "../src/index";
 
 
 function fakeSandbox(options: {
   interceptOutboundHttp?: (addr: string, binding: Fetcher) => Promise<void> | void;
+  interceptOutboundHttps?: (addr: string, binding: Fetcher) => Promise<void> | void;
   interceptThrows?: boolean;
   running?: boolean;
   snapshotId?: string;
+  initialStorage?: Record<string, unknown>;
+  withAiProxy?: boolean;
+  aiProxyHostname?: string;
+  execExitCode?: number;
+  execStderr?: string;
 }) {
-  const calls: Array<{ addr: string; binding: Fetcher }> = [];
+  const calls: Array<{ addr: string; binding: Fetcher; https?: boolean }> = [];
+  const events: string[] = [];
+  const storageMap = new Map<string, unknown>(Object.entries(options.initialStorage ?? {}));
+  if (options.snapshotId) storageMap.set("snapshotId", options.snapshotId);
+  let alarmAt: number | null = null;
+
+  const portFetch = vi.fn(async () => new Response("vscode-ok", { status: 200 }));
+  const execCalls: string[][] = [];
   const container = {
     images: { sandbox: "sandbox-image" },
     running: Boolean(options.running),
-    start: vi.fn(async () => {
+    start: vi.fn(() => {
+      events.push("container.start");
       container.running = true;
     }),
+    destroy: vi.fn(async () => {
+      container.running = false;
+    }),
+    snapshotContainer: vi.fn(async () => {
+      events.push("container.snapshot");
+      return { id: "snap-new" };
+    }),
     setInactivityTimeout: vi.fn(async () => {}),
+    getTcpPort: vi.fn(() => ({ fetch: portFetch })),
+    exec: vi.fn(async (argv: string[]) => {
+      execCalls.push(argv);
+      events.push(`exec:${argv[2] ?? argv[0]}`);
+      return {
+        exitCode: Promise.resolve(options.execExitCode ?? 0),
+        output: async () => ({
+          exitCode: options.execExitCode ?? 0,
+          stdout: new Uint8Array(),
+          stderr: new TextEncoder().encode(options.execStderr ?? ""),
+        }),
+      };
+    }),
     interceptOutboundHttp: options.interceptOutboundHttp ?? (async (addr: string, binding: Fetcher) => {
-      calls.push({ addr, binding });
+      events.push(`interceptHttp:${addr}`);
+      calls.push({ addr, binding, https: false });
+    }),
+    interceptOutboundHttps: options.interceptOutboundHttps ?? (async (addr: string, binding: Fetcher) => {
+      events.push(`interceptHttps:${addr}`);
+      calls.push({ addr, binding, https: true });
     }),
   };
   if (options.interceptThrows) {
     container.interceptOutboundHttp = async () => {
       throw new Error("boom");
     };
+    container.interceptOutboundHttps = async () => {
+      throw new Error("boom");
+    };
   }
 
   let blocked: Promise<unknown> | undefined;
+  const aiProxyFetch = vi.fn(async () => new Response("ok"));
+  const env: {
+    DEV_SANDBOX: DurableObjectNamespace<DevSandbox>;
+    LOCAL_INFERENCE?: Fetcher;
+    AI_PROXY?: Fetcher;
+    AI_PROXY_HOSTNAME?: string;
+    CODE_IDLE_MINUTES?: string;
+  } = {
+    DEV_SANDBOX: {} as DurableObjectNamespace<DevSandbox>,
+    LOCAL_INFERENCE: { fetch: vi.fn() } as unknown as Fetcher,
+    ...(options.withAiProxy ? { AI_PROXY: { fetch: aiProxyFetch } as unknown as Fetcher } : {}),
+    ...(options.aiProxyHostname ? { AI_PROXY_HOSTNAME: options.aiProxyHostname } : {}),
+  };
+
   const ctx = {
+    id: { name: "af-user-1" },
     storage: {
-      get: vi.fn(async () => new Map(options.snapshotId ? [["snapshotId", options.snapshotId]] : [])),
-      put: vi.fn(async () => {}),
-      delete: vi.fn(async () => {}),
-      list: vi.fn(async () => new Map()),
+      get: vi.fn(async (key: string | string[]) => {
+        if (Array.isArray(key)) {
+          const out = new Map<string, unknown>();
+          for (const k of key) {
+            if (storageMap.has(k)) out.set(k, storageMap.get(k));
+          }
+          return out;
+        }
+        return storageMap.get(key);
+      }),
+      put: vi.fn(async (kOrObj: string | Record<string, unknown>, val?: unknown) => {
+        if (typeof kOrObj === "string") {
+          storageMap.set(kOrObj, val);
+        } else {
+          for (const [k, v] of Object.entries(kOrObj)) storageMap.set(k, v);
+        }
+      }),
+      delete: vi.fn(async (k: string) => storageMap.delete(k)),
+      deleteAll: vi.fn(async () => storageMap.clear()),
+      list: vi.fn(async () => new Map(storageMap)),
+      getAlarm: vi.fn(async () => alarmAt),
+      setAlarm: vi.fn(async (at: number) => {
+        alarmAt = at;
+      }),
+      deleteAlarm: vi.fn(async () => {
+        alarmAt = null;
+      }),
     },
     container,
+    exports: {
+      AiProxyGateway: vi.fn(({ props }: { props: { sub: string } }) => ({
+        __gatewaySub: props.sub,
+        fetch: aiProxyFetch,
+      })),
+      SandboxControlGateway: vi.fn(({ props }: { props: { sandboxKey: string } }) => ({
+        __sandboxKey: props.sandboxKey,
+        fetch: vi.fn(),
+      })),
+    },
     blockConcurrencyWhile: vi.fn((callback: () => Promise<unknown>) => {
       blocked = callback();
       return blocked;
     }),
   };
 
-  const env: {
-    DEV_SANDBOX: DurableObjectNamespace<DevSandbox>;
-    LOCAL_INFERENCE?: Fetcher;
-  } = {
-    DEV_SANDBOX: {} as DurableObjectNamespace<DevSandbox>,
-    LOCAL_INFERENCE: { fetch: vi.fn() } as unknown as Fetcher,
-  };
   const sandbox = new DevSandbox(ctx as never, env as never);
-  return { calls, container, ctx, env, sandbox, getBlocked: () => blocked };
+  return {
+    calls,
+    events,
+    container,
+    ctx,
+    env,
+    sandbox,
+    storageMap,
+    portFetch,
+    execCalls,
+    aiProxyFetch,
+    getAlarm: () => alarmAt,
+    getBlocked: () => blocked,
+  };
 }
 
 describe("local inference VPC intercept", () => {
@@ -70,7 +172,8 @@ describe("local inference VPC intercept", () => {
     await (fake.sandbox as any).boot();
 
     expect(fake.container.start).toHaveBeenCalled();
-    expect(fake.calls).toEqual([{ addr: "local-inference.internal", binding: fake.env.LOCAL_INFERENCE }]);
+    expect(fake.calls.some((c) => c.addr === "local-inference.internal")).toBe(true);
+    expect(fake.calls.some((c) => c.addr === "sandbox-ctl.internal")).toBe(true);
   });
 
   it("registers the intercept when restoring from a snapshot", async () => {
@@ -81,7 +184,8 @@ describe("local inference VPC intercept", () => {
     expect(fake.container.start).toHaveBeenCalledWith(
       expect.objectContaining({ containerSnapshot: { id: "snap-123" } }),
     );
-    expect(fake.calls).toEqual([{ addr: "local-inference.internal", binding: fake.env.LOCAL_INFERENCE }]);
+    expect(fake.calls.some((c) => c.addr === "local-inference.internal")).toBe(true);
+    expect(fake.calls.some((c) => c.addr === "sandbox-ctl.internal")).toBe(true);
   });
 
   it("registers the intercept when resuming an already-running container", async () => {
@@ -89,7 +193,8 @@ describe("local inference VPC intercept", () => {
 
     await fake.getBlocked();
 
-    expect(fake.calls).toEqual([{ addr: "local-inference.internal", binding: fake.env.LOCAL_INFERENCE }]);
+    expect(fake.calls.some((c) => c.addr === "local-inference.internal")).toBe(true);
+    expect(fake.calls.some((c) => c.addr === "sandbox-ctl.internal")).toBe(true);
   });
 
   it("does not attempt an intercept when unbound", async () => {
@@ -98,7 +203,8 @@ describe("local inference VPC intercept", () => {
 
     await (fake.sandbox as any).boot();
 
-    expect(fake.calls).toEqual([]);
+    expect(fake.calls.some((c) => c.addr === "local-inference.internal")).toBe(false);
+    expect(fake.calls.some((c) => c.addr === "cf-aig-proxy.dev")).toBe(false);
   });
 
   it("keeps booting and logging when the intercept is unavailable or throws", async () => {
@@ -114,5 +220,247 @@ describe("local inference VPC intercept", () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("local inference intercept failed: boom"));
 
     warn.mockRestore();
+  });
+});
+
+describe("HTTPS AI proxy outbound intercept & AiProxyGateway", () => {
+  it("registers interceptOutboundHttps(cf-aig-proxy.dev) BEFORE container.start() and runs trust-cf-ca.sh after boot", async () => {
+    const fake = fakeSandbox({ running: false, withAiProxy: true });
+    await (fake.sandbox as any).boot();
+
+    expect(fake.ctx.exports.AiProxyGateway).toHaveBeenCalledWith({ props: { sub: "af-user-1" } });
+    expect(fake.calls.some((c) => c.addr === "cf-aig-proxy.dev" && c.https === true)).toBe(true);
+    const interceptIdx = fake.events.indexOf("interceptHttps:cf-aig-proxy.dev");
+    const startIdx = fake.events.indexOf("container.start");
+    expect(interceptIdx).toBeGreaterThanOrEqual(0);
+    expect(startIdx).toBeGreaterThan(interceptIdx);
+    expect(fake.execCalls.some((argv) => (argv[2] ?? "").includes("trust-cf-ca.sh"))).toBe(true);
+  });
+
+  it("supports custom AI_PROXY_HOSTNAME", async () => {
+    const fake = fakeSandbox({ running: false, withAiProxy: true, aiProxyHostname: "ai.custom.dev" });
+    await (fake.sandbox as any).boot();
+
+    expect(fake.calls.some((c) => c.addr === "ai.custom.dev" && c.https === true)).toBe(true);
+  });
+
+  it("AiProxyGateway stamps X-AF-User and X-AF-Surface: vscode and strips spoofed headers", async () => {
+    let forwarded: Request | undefined;
+    const aiProxy = {
+      fetch: vi.fn(async (req: Request) => {
+        forwarded = req;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }),
+    };
+    const gw = new AiProxyGateway(
+      { props: { sub: "af-alice" } } as never,
+      { AI_PROXY: aiProxy } as never,
+    );
+
+    const res = await gw.fetch(
+      new Request("http://ai.internal/v1/models", {
+        headers: {
+          Authorization: "Bearer spoofed",
+          "X-AF-User": "evil",
+          "X-AF-Surface": "hermes",
+          "CF-Access-Client-Id": "id",
+          "CF-Access-Client-Secret": "secret",
+          "Cf-Access-Jwt-Assertion": "jwt",
+        },
+      }),
+    );
+
+    expect(res.status).toBe(200);
+    expect(forwarded?.headers.get("X-AF-User")).toBe("af-alice");
+    expect(forwarded?.headers.get("X-AF-Surface")).toBe("vscode");
+    expect(forwarded?.headers.get("Authorization")).toBeNull();
+    expect(forwarded?.headers.get("CF-Access-Client-Id")).toBeNull();
+    expect(forwarded?.headers.get("CF-Access-Client-Secret")).toBeNull();
+    expect(forwarded?.headers.get("Cf-Access-Jwt-Assertion")).toBeNull();
+  });
+
+  it("AiProxyGateway returns 503 when AI_PROXY is unbound", async () => {
+    const gw = new AiProxyGateway({ props: { sub: "af-alice" } } as never, {} as never);
+    const res = await gw.fetch(new Request("http://ai.internal/v1/models"));
+    expect(res.status).toBe(503);
+  });
+});
+
+describe("sandbox-ctl.internal outbound intercept & SandboxControlGateway", () => {
+  it("routes /__af/code/status -> /status and /__af/code/* -> /code/* with verified X-Sandbox-Key", async () => {
+    const forwarded: Request[] = [];
+    const doFetch = vi.fn(async (req: Request) => {
+      forwarded.push(req);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    const getByName = vi.fn(() => ({ fetch: doFetch }));
+    const gw = new SandboxControlGateway(
+      { props: { sandboxKey: "af-user-1" } } as never,
+      { DEV_SANDBOX: { getByName } } as never,
+    );
+
+    const statusRes = await gw.fetch(
+      new Request("http://sandbox-ctl.internal/__af/code/status", {
+        headers: { "X-Sandbox-Key": "spoofed-key" },
+      }),
+    );
+    expect(statusRes.status).toBe(200);
+    expect(getByName).toHaveBeenCalledWith("af-user-1");
+    expect(new URL(forwarded[0].url).pathname).toBe("/status");
+    expect(forwarded[0].headers.get("X-Sandbox-Key")).toBe("af-user-1");
+
+    for (const op of ["activity", "lease", "stop", "wake"]) {
+      const res = await gw.fetch(
+        new Request(`http://sandbox-ctl.internal/__af/code/${op}`, {
+          method: "POST",
+          body: JSON.stringify({ hours: 2 }),
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(new URL(forwarded[forwarded.length - 1].url).pathname).toBe(`/code/${op}`);
+      expect(forwarded[forwarded.length - 1].headers.get("X-Sandbox-Key")).toBe("af-user-1");
+    }
+
+    const unknownRes = await gw.fetch(new Request("http://sandbox-ctl.internal/__af/code/unknown"));
+    expect(unknownRes.status).toBe(404);
+  });
+});
+
+describe("openvscode-server lazy-start, root proxy, and parked gate", () => {
+  it("blocks parked sandboxes even on document loads (mayStart=1)", async () => {
+    const fake = fakeSandbox({ running: false, initialStorage: { parked: true } });
+    const res = await fake.sandbox.fetch(
+      new Request("https://sandbox/", {
+        headers: { "X-Sandbox-Surface": "code", "X-Sandbox-May-Start": "1" },
+      }),
+    );
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ state: "parked" });
+    expect(fake.container.start).not.toHaveBeenCalled();
+  });
+
+  it("blocks asleep sandboxes on background/WS requests (mayStart=0)", async () => {
+    const fake = fakeSandbox({ running: false });
+    const res = await fake.sandbox.fetch(
+      new Request("https://sandbox/ws", {
+        headers: { "X-Sandbox-Surface": "code", "X-Sandbox-May-Start": "0" },
+      }),
+    );
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ state: "asleep" });
+    expect(fake.container.start).not.toHaveBeenCalled();
+  });
+
+  it("wakes asleep sandbox on document load (mayStart=1), runs fallback-capable start script, and proxies to port 3000", async () => {
+    const fake = fakeSandbox({ running: false });
+    const res = await fake.sandbox.fetch(
+      new Request("https://sandbox/?folder=/workspace", {
+        headers: {
+          "X-Sandbox-Key": "af-alice",
+          "X-Sandbox-Surface": "code",
+          "X-Sandbox-May-Start": "1",
+        },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("vscode-ok");
+    expect(fake.container.start).toHaveBeenCalledTimes(1);
+    const codeStartScript = fake.execCalls.find((argv) => (argv[2] ?? "").includes("openvscode-server"))?.[2] ?? "";
+    expect(codeStartScript).toContain("/opt/openvscode-server/bin/openvscode-server");
+    expect(codeStartScript).toContain("--port 3000 --without-connection-token --default-folder /workspace");
+    expect(codeStartScript).toContain("AI_PROXY_HOSTNAME");
+    expect(codeStartScript).toContain("NODE_EXTRA_CA_CERTS");
+    expect(fake.container.getTcpPort).toHaveBeenCalledWith(3000);
+    expect(fake.storageMap.get("codeRunning")).toBe(true);
+    expect(fake.storageMap.get("sandboxKey")).toBe("af-alice");
+  });
+
+  it("does not mark passive root proxy traffic as user activity", async () => {
+    const initialActivity = 1_000_000;
+    const fake = fakeSandbox({
+      running: true,
+      initialStorage: { codeRunning: true, lastActivity: initialActivity, lastCodeActivity: initialActivity },
+    });
+    const res = await fake.sandbox.fetch(
+      new Request("https://sandbox/oss-websocket", {
+        headers: { "X-Sandbox-Surface": "code", "X-Sandbox-May-Start": "0" },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(fake.storageMap.get("lastActivity")).toBe(initialActivity);
+    expect(fake.storageMap.get("lastCodeActivity")).toBe(initialActivity);
+  });
+});
+
+describe("code control endpoints and alarm TTL", () => {
+  it("handles /code/activity, /code/lease, /code/stop, /code/wake, and /status", async () => {
+    const fake = fakeSandbox({ running: true, initialStorage: { codeRunning: true } });
+
+    const actRes = await fake.sandbox.fetch(new Request("https://sandbox/code/activity", { method: "POST" }));
+    expect(actRes.status).toBe(200);
+
+    const badLease = await fake.sandbox.fetch(
+      new Request("https://sandbox/code/lease", {
+        method: "POST",
+        body: JSON.stringify({ hours: 11 }),
+      }),
+    );
+    expect(badLease.status).toBe(400);
+
+    const goodLease = await fake.sandbox.fetch(
+      new Request("https://sandbox/code/lease", {
+        method: "POST",
+        body: JSON.stringify({ hours: 4 }),
+      }),
+    );
+    expect(goodLease.status).toBe(200);
+    const leaseBody = (await goodLease.json()) as { lease: { reason: string } };
+    expect(leaseBody.lease.reason).toBe("lease");
+
+    const statusRes = await fake.sandbox.fetch(new Request("https://sandbox/status"));
+    const statusBody = (await statusRes.json()) as { code_running: boolean; parked: boolean; lease: { reason: string } };
+    expect(statusBody.code_running).toBe(true);
+    expect(statusBody.parked).toBe(false);
+    expect(statusBody.lease.reason).toBe("lease");
+
+    const stopRes = await fake.sandbox.fetch(new Request("https://sandbox/code/stop", { method: "POST" }));
+    expect(stopRes.status).toBe(200);
+    expect(fake.container.snapshotContainer).toHaveBeenCalled();
+    expect(fake.container.destroy).toHaveBeenCalledWith("user-stop");
+    expect(fake.storageMap.get("parked")).toBe(true);
+
+    const wakeRes = await fake.sandbox.fetch(new Request("https://sandbox/code/wake", { method: "POST" }));
+    expect(wakeRes.status).toBe(200);
+    expect(fake.storageMap.get("parked")).toBeUndefined();
+    expect(fake.storageMap.get("codeRunning")).toBe(true);
+  });
+
+  it("alarm respects active leaseUntil and stops+parks after 20m VS Code idle", async () => {
+    const now = Date.now();
+    const fake = fakeSandbox({
+      running: true,
+      initialStorage: {
+        codeRunning: true,
+        lastActivity: now - 30 * 60_000,
+        lastCodeActivity: now - 30 * 60_000,
+        savedAt: now - 35 * 60_000,
+        leaseUntil: now + 60 * 60_000,
+      },
+    });
+
+    await fake.sandbox.alarm();
+    expect(fake.container.destroy).not.toHaveBeenCalled();
+
+    // Now expire the lease: 30m > 20m CODE_IDLE_LIMIT_MS, so it saves, destroys, and parks.
+    fake.storageMap.set("leaseUntil", now - 1000);
+    await fake.sandbox.alarm();
+    const dockerStopIdx = fake.events.findIndex((e) => e.includes("docker stop"));
+    const snapshotIdx = fake.events.indexOf("container.snapshot");
+    expect(dockerStopIdx).toBeGreaterThanOrEqual(0);
+    expect(snapshotIdx).toBeGreaterThan(dockerStopIdx);
+    expect(fake.container.snapshotContainer).toHaveBeenCalled();
+    expect(fake.container.destroy).toHaveBeenCalledWith("idle");
+    expect(fake.storageMap.get("parked")).toBe(true);
+    expect(fake.storageMap.get("codeRunning")).toBe(false);
   });
 });

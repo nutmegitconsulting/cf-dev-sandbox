@@ -56,6 +56,8 @@ jobs:
         run: node scripts/render-wrangler.mjs --config wrangler.prod.jsonc --out wrangler.local.jsonc
         env:
           AF_LOCAL_INFERENCE_SERVICE_ID: ${{ secrets.AF_LOCAL_INFERENCE_SERVICE_ID }}
+          AF_AI_PROXY_WORKER: ${{ vars.AF_AI_PROXY_WORKER }}
+          AF_AI_PROXY_HOSTNAME: ${{ vars.AF_AI_PROXY_HOSTNAME }}
 
       - name: Deploy
         run: npx wrangler deploy -c wrangler.local.jsonc
