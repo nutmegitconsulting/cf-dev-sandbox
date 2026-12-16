@@ -80,6 +80,18 @@ To run a second, separate set of sandboxes from the same code, deploy under anot
 (`npx wrangler deploy --name my-other-sandboxes`) or with its own config file, as `wrangler.prod.jsonc` does.
 Sandboxes and their snapshots belong to the deployment that made them.
 
+### Optional private inference endpoint (`LOCAL_INFERENCE` / Workers VPC)
+
+To let commands inside the sandbox reach a private OpenAI-compatible inference server (the same Workers VPC Service used by `agent-flare`), render a local Wrangler config with `AF_LOCAL_INFERENCE_SERVICE_ID` (or `LOCAL_INFERENCE_SERVICE_ID`) set to the VPC Service UUID and deploy with it:
+
+```bash
+AF_LOCAL_INFERENCE_SERVICE_ID=<VPC_SERVICE_UUID> \
+  node scripts/render-wrangler.mjs --config wrangler.prod.jsonc --out wrangler.local.jsonc
+npx wrangler deploy -c wrangler.local.jsonc
+```
+
+`wrangler.local.jsonc` is gitignored so real service IDs stay out of version control. When `LOCAL_INFERENCE` is bound, `DevSandbox` registers an outbound HTTP intercept for `local-inference.internal` on startup, snapshot restore, and Durable Object restart, so code inside the sandbox can call `http://local-inference.internal/v1/...` with no credentials or public hostname. When unbound, no intercept is registered and behavior is unchanged.
+
 ## Who can reach it
 
 As shipped, the Worker has **no public address** (`workers_dev: false`, no routes). There are two ways to
