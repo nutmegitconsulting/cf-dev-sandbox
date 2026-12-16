@@ -17,6 +17,7 @@ function fakeSandbox(options: {
   interceptOutboundHttp?: (addr: string, binding: Fetcher) => Promise<void> | void;
   interceptThrows?: boolean;
   running?: boolean;
+  snapshotId?: string;
 }) {
   const calls: Array<{ addr: string; binding: Fetcher }> = [];
   const container = {
@@ -39,7 +40,7 @@ function fakeSandbox(options: {
   let blocked: Promise<unknown> | undefined;
   const ctx = {
     storage: {
-      get: vi.fn(async () => new Map()),
+      get: vi.fn(async () => new Map(options.snapshotId ? [["snapshotId", options.snapshotId]] : [])),
       put: vi.fn(async () => {}),
       delete: vi.fn(async () => {}),
       list: vi.fn(async () => new Map()),
@@ -69,6 +70,17 @@ describe("local inference VPC intercept", () => {
     await (fake.sandbox as any).boot();
 
     expect(fake.container.start).toHaveBeenCalled();
+    expect(fake.calls).toEqual([{ addr: "local-inference.internal", binding: fake.env.LOCAL_INFERENCE }]);
+  });
+
+  it("registers the intercept when restoring from a snapshot", async () => {
+    const fake = fakeSandbox({ running: false, snapshotId: "snap-123" });
+
+    await (fake.sandbox as any).boot();
+
+    expect(fake.container.start).toHaveBeenCalledWith(
+      expect.objectContaining({ containerSnapshot: { id: "snap-123" } }),
+    );
     expect(fake.calls).toEqual([{ addr: "local-inference.internal", binding: fake.env.LOCAL_INFERENCE }]);
   });
 
