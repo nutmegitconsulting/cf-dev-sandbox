@@ -33,6 +33,28 @@ RUN bash -lc 'chromium --headless --dump-dom "data:text/html,<h1>browser-ok</h1>
     && bash -lc 'python3 -c "from playwright.sync_api import sync_playwright as p; c=p().start(); b=c.chromium.launch(); g=b.new_page(); g.set_content(\"<h1>py-ok</h1>\"); assert g.pdf(); b.close(); c.stop()"' \
     && bash -lc "node -e \"require('playwright').chromium.launch().then(async b=>{const p=await b.newPage();await p.setContent('ok');await p.screenshot();await b.close()})\""
 
-RUN mkdir -p /workspace
+RUN mkdir -p /workspace /etc/docker /usr/local/share/ca-certificates \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+         docker.io docker-buildx docker-compose containerd iptables fuse-overlayfs \
+    && rm -rf /var/lib/apt/lists/* \
+    && printf '{\n  "storage-driver": "overlay2",\n  "exec-opt": ["native.cgroupdriver=cgroupfs"],\n  "iptables": false,\n  "ip6tables": false,\n  "ip-forward": false,\n  "log-driver": "json-file",\n  "log-opts": {\n    "max-size": "10m",\n    "max-file": "3"\n  },\n  "builder": {\n    "gc": {\n      "enabled": true,\n      "defaultKeepStorage": "2GB"\n    }\n  }\n}\n' > /etc/docker/daemon.json \
+    && printf '#!/bin/sh\nset -e\nif /usr/bin/docker info >/dev/null 2>&1; then\n  exit 0\nfi\nstart_dockerd() {\n  driver_flag="$1"\n  rm -f /var/run/docker.pid /var/run/docker.sock\n  nohup /usr/bin/dockerd $driver_flag >/var/log/dockerd.log 2>&1 &\n  pid=$!\n  i=0\n  while [ "$i" -lt 30 ]; do\n    if [ -S /var/run/docker.sock ] && /usr/bin/docker info >/dev/null 2>&1; then\n      return 0\n    fi\n    if ! kill -0 "$pid" 2>/dev/null; then\n      return 1\n    fi\n    i=$((i + 1))\n    sleep 0.5\n  done\n  return 1\n}\nstart_dockerd "" || start_dockerd "--storage-driver=vfs"\n' > /usr/local/bin/ensure-dockerd \
+    && printf '#!/bin/sh\nset -e\n/usr/local/bin/ensure-dockerd\nexec /usr/bin/docker "$@"\n' > /usr/local/bin/docker \
+    && printf '#!/bin/sh\nif [ -f /etc/cloudflare/certs/cloudflare-containers-ca.crt ]; then\n  cp /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-container.crt\n  update-ca-certificates >/dev/null 2>&1 || true\nfi\n' > /usr/local/bin/trust-cf-ca.sh \
+    && chmod +x /usr/local/bin/ensure-dockerd /usr/local/bin/docker /usr/local/bin/trust-cf-ca.sh \
+    && printf 'export NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt\nexport SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n' > /etc/profile.d/cf-ca.sh
+# Browser-based VS Code (openvscode-server), lazy-started on port 3000 only when opened via code subdomain.
+ARG OPENVSCODE_SERVER_VERSION=openvscode-server-v1.109.5
+ENV AF_SANDBOX_RELAY_URL=http://sandbox-ctl.internal \
+    NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+RUN mkdir -p /opt/openvscode-server /root/.openvscode-server/data/Machine \
+    && curl -fsSL "https://github.com/gitpod-io/openvscode-server/releases/download/${OPENVSCODE_SERVER_VERSION}/${OPENVSCODE_SERVER_VERSION}-linux-x64.tar.gz" \
+       | tar -xz -C /opt/openvscode-server --strip-components=1 \
+    && test -x /opt/openvscode-server/bin/openvscode-server \
+    && printf '{\n  "search.exclude": {\n    "**/.secrets/**": true,\n    "**/node_modules/**": true\n  },\n  "files.watcherExclude": {\n    "**/.secrets/**": true,\n    "**/node_modules/**": true\n  }\n}\n' > /root/.openvscode-server/data/Machine/settings.json \
+    && printf 'export OPENAI_BASE_URL="https://${AI_PROXY_HOSTNAME:-cf-aig-proxy.dev}/v1"\nexport OPENAI_API_KEY=sandbox-proxy\n' > /etc/profile.d/ai-proxy.sh
+COPY vscode-ext/af-sandbox-ttl /opt/openvscode-server/extensions/af-sandbox-ttl
 WORKDIR /root
 CMD ["sleep", "infinity"]

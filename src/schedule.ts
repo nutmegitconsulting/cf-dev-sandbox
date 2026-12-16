@@ -4,12 +4,19 @@
  */
 
 const MINUTE = 60_000;
-const DAY = 24 * 60 * MINUTE;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
 
 /** How often a running sandbox is checked. */
 export const CHECK_INTERVAL_MS = MINUTE;
-/** A sandbox with no command for this long is saved and stopped. */
+/** A headless sandbox with no command for this long is saved and stopped. */
 export const IDLE_LIMIT_MS = 10 * MINUTE;
+/** A sandbox running VS Code with no real input for this long is saved and stopped. */
+export const CODE_IDLE_LIMIT_MS = 20 * MINUTE;
+/** Warn in the status bar when this much time remains before a lease or idle stop. */
+export const LEASE_WARNING_MS = 10 * MINUTE;
+/** Maximum manual keep-awake lease in hours. No hard session cap: active work stays up. */
+export const MAX_LEASE_HOURS = 10;
 /** A sandbox in use is saved at most this often, so a crash loses little. */
 export const CHECKPOINT_INTERVAL_MS = 15 * MINUTE;
 /** Backstop: the platform stops the instance if the checks themselves stop. Longer than a check. */
@@ -109,5 +116,76 @@ export function ptyControl(text: string): { resize: PtySize } | null {
   } catch {
     // not JSON
   }
+  return null;
+}
+
+export interface LeaseState {
+  /** Epoch ms when an explicit keep-awake lease expires. */
+  leaseUntil?: number;
+  /** Epoch ms when the user last tapped a keep-awake control. */
+  lastTapAt?: number;
+}
+
+export interface LeaseView {
+  /** Epoch ms when this sandbox is due to stop on its own, or null if unknown. */
+  stopsAt: number | null;
+  reason: "lease" | "idle" | null;
+  /** True inside the final LEASE_WARNING_MS before stopsAt. */
+  warn: boolean;
+  /** True once now >= stopsAt. */
+  due: boolean;
+}
+
+/** Parses CODE_IDLE_MINUTES env var, falling back to CODE_IDLE_LIMIT_MS (20m). */
+export function codeIdleLimitMs(value: string | undefined): number {
+  if (value === undefined || value.trim() === "") return CODE_IDLE_LIMIT_MS;
+  const minutes = Number(value);
+  return Number.isFinite(minutes) && minutes > 0 ? minutes * MINUTE : CODE_IDLE_LIMIT_MS;
+}
+
+/** Accepts integer hours 1..10 only. Anything else is refused. */
+export function parseLeaseHours(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isInteger(value)) return null;
+  if (value < 1 || value > MAX_LEASE_HOURS) return null;
+  return value;
+}
+
+/** Counted from now (the tap), so renewing never stacks past MAX_LEASE_HOURS. */
+export function nextLease(hours: number, now: number): Required<LeaseState> {
+  return { leaseUntil: now + hours * HOUR, lastTapAt: now };
+}
+
+/** Computes when the sandbox will stop next: active lease takes precedence over idle timeout. */
+export function leaseView(state: LeaseState, idleAnchor: number, idleLimitMs: number, now: number): LeaseView {
+  let stopsAt: number | null = null;
+  let reason: LeaseView["reason"] = null;
+  if (typeof state.leaseUntil === "number" && state.leaseUntil > 0) {
+    stopsAt = state.leaseUntil;
+    reason = "lease";
+  } else if (idleAnchor > 0) {
+    stopsAt = idleAnchor + idleLimitMs;
+    reason = "idle";
+  }
+  return {
+    stopsAt,
+    reason,
+    warn: stopsAt !== null && now >= stopsAt - LEASE_WARNING_MS,
+    due: stopsAt !== null && now >= stopsAt,
+  };
+}
+
+/**
+ * Anti-reconnect gate for VS Code requests:
+ * - A parked container never wakes from HTTP/WS traffic (only explicit POST /code/wake).
+ * - An asleep (unparked) container only wakes on document loads (X-Sandbox-May-Start: 1).
+ */
+export function wakeBlockReason(
+  running: boolean,
+  parked: boolean,
+  mayStart: string | null,
+): "parked" | "asleep" | null {
+  if (running) return null;
+  if (parked) return "parked";
+  if (mayStart !== "1") return "asleep";
   return null;
 }
