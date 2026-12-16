@@ -1,0 +1,39 @@
+name: Deploy dev
+
+# Dev pipeline for the dev-cf-dev-sandbox fork. Deploys the cf-dev-sandbox Worker to the
+# development environment on pushes to main (and manually). Prod deploys happen in the
+# upstream repo only — this workflow never touches prod.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+      - run: npm test
+      - run: npm run check
+
+      - name: Render wrangler config
+        run: node scripts/render-wrangler.mjs --config wrangler.jsonc --out wrangler.local.jsonc
+        env:
+          AF_LOCAL_INFERENCE_SERVICE_ID: ${{ secrets.AF_LOCAL_INFERENCE_SERVICE_ID }}
+
+      - name: Deploy
+        run: npx wrangler deploy -c wrangler.local.jsonc
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
