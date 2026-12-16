@@ -25,6 +25,9 @@
   "exports": {
     "DevSandbox": { "type": "durable-object", "storage": "sqlite" }
   },
+  // Optional Workers VPC Service for private inference (rendered by scripts/render-wrangler.mjs
+  // when AF_LOCAL_INFERENCE_SERVICE_ID or LOCAL_INFERENCE_SERVICE_ID is set).
+  // LOCAL_INFERENCE_VPC_SLOT
   "vars": {
     // Dev sandboxes need npm install / git clone. Nothing secret is ever placed inside.
     "ENABLE_INTERNET": "true",
