@@ -50,7 +50,16 @@ export interface Env {
   ENABLE_INTERNET?: string;
   /** Instance size: lite, basic, standard-1 ... standard-4. Default lite. */
   SANDBOX_INSTANCE?: string;
+  /** Optional Workers VPC Service binding for a private inference endpoint. */
+  LOCAL_INFERENCE?: Fetcher;
 }
+
+/**
+ * Fake hostname the container uses to reach the private inference endpoint. The
+ * outbound intercept registered on the container routes it to the VPC Service
+ * binding, which carries the real host/port.
+ */
+const LOCAL_INFERENCE_INTERNAL_HOST = "local-inference.internal";
 
 /** Durable Object storage. Times are epoch milliseconds. */
 interface State {
@@ -111,14 +120,38 @@ export class DevSandbox extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    // The inactivity timeout doesn't survive a Durable Object restart: set it again.
+    // The inactivity timeout and outbound-intercept registrations don't survive a Durable
+    // Object restart: re-apply both while the container keeps running.
     const container = ctx.container;
     if (container?.running) {
-      void ctx.blockConcurrencyWhile(() => container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS));
+      void ctx.blockConcurrencyWhile(async () => {
+        await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+        await this.registerLocalInferenceIntercept();
+      });
     }
   }
 
   // --- state -------------------------------------------------------------------------------------
+
+  /**
+   * Registers the outbound intercept for the private inference endpoint. Fail-soft: an
+   * unavailable or failing intercept surface must not prevent the sandbox from booting.
+   */
+  private async registerLocalInferenceIntercept(): Promise<void> {
+    const binding = this.env.LOCAL_INFERENCE;
+    if (!binding) return;
+    const container = this.ctx.container;
+    if (!container || typeof container.interceptOutboundHttp !== "function") {
+      console.warn("[cf-dev-sandbox] container intercept surface unavailable");
+      return;
+    }
+    try {
+      await container.interceptOutboundHttp(LOCAL_INFERENCE_INTERNAL_HOST, binding);
+    } catch (err) {
+      console.warn(`[cf-dev-sandbox] local inference intercept failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   private async state(): Promise<State> {
     const entries = await this.ctx.storage.get<number | string>([
       "snapshotId", "snapshotAnchor", "savedAt", "lastActivity", "keepaliveUntil",
@@ -161,6 +194,7 @@ export class DevSandbox extends DurableObject<Env> {
     // A restore resets the snapshot's 30 days. With no snapshot, nothing is on disk worth saving yet.
     await this.ctx.storage.put(snapshotId ? { snapshotAnchor: now, savedAt: now } : { savedAt: now });
     await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+    await this.registerLocalInferenceIntercept();
   }
 
   private async ensureRunning(): Promise<Container> {
