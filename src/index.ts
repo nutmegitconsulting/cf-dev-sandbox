@@ -617,7 +617,11 @@ export class DevSandbox extends DurableObject<Env> {
       return json({ state: blocked }, 503);
     }
     const container = await this.ensureCodeServer();
-    return container.getTcpPort(CODE_PORT).fetch(request);
+    const upstreamUrl = new URL(request.url);
+    if (upstreamUrl.protocol === "https:") {
+      upstreamUrl.protocol = "http:";
+    }
+    return container.getTcpPort(CODE_PORT).fetch(new Request(upstreamUrl.toString(), request));
   }
 
   private async codeActivity(): Promise<Response> {
