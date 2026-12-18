@@ -370,6 +370,7 @@ describe("openvscode-server lazy-start, root proxy, and parked gate", () => {
     expect(codeStartScript).toContain("--port 3000 --without-connection-token --default-folder /workspace");
     expect(codeStartScript).toContain("AI_PROXY_HOSTNAME");
     expect(codeStartScript).toContain("NODE_EXTRA_CA_CERTS");
+    expect(codeStartScript).toContain("Default Dark Modern");
     expect(fake.container.getTcpPort).toHaveBeenCalledWith(3000);
     expect(fake.storageMap.get("codeRunning")).toBe(true);
     expect(fake.storageMap.get("sandboxKey")).toBe("af-alice");
