@@ -373,6 +373,29 @@ describe("openvscode-server lazy-start, root proxy, and parked gate", () => {
     expect(fake.container.getTcpPort).toHaveBeenCalledWith(3000);
     expect(fake.storageMap.get("codeRunning")).toBe(true);
     expect(fake.storageMap.get("sandboxKey")).toBe("af-alice");
+    const proxiedReq = (fake.portFetch.mock.calls[0] as unknown[] | undefined)?.[0] as Request | undefined;
+    expect(proxiedReq?.url).toBe("http://sandbox/?folder=/workspace");
+  });
+
+  it("rewrites https://code-dev.hermes-test.app/... to http:// before getTcpPort(3000).fetch()", async () => {
+    const fake = fakeSandbox({
+      running: true,
+      initialStorage: { codeRunning: true },
+    });
+    const res = await fake.sandbox.fetch(
+      new Request("https://code-dev.hermes-test.app/?folder=/workspace", {
+        headers: {
+          "X-Sandbox-Surface": "code",
+          "X-Sandbox-May-Start": "1",
+          Upgrade: "websocket",
+          Connection: "Upgrade",
+        },
+      }),
+    );
+    expect(res.status).toBe(200);
+    const proxiedReq = (fake.portFetch.mock.calls[0] as unknown[] | undefined)?.[0] as Request | undefined;
+    expect(proxiedReq?.url).toBe("http://code-dev.hermes-test.app/?folder=/workspace");
+    expect(proxiedReq?.headers.get("Upgrade")).toBe("websocket");
   });
 
   it("does not mark passive root proxy traffic as user activity", async () => {
