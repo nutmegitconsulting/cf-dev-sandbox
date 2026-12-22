@@ -207,12 +207,19 @@ async function primeLanguageModels(maxAttempts = 10, delayMs = 2_000) {
   }
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
+      const copilotExt =
+        vscode.extensions && typeof vscode.extensions.getExtension === "function"
+          ? vscode.extensions.getExtension("GitHub.copilot-chat")
+          : undefined;
+      if (copilotExt && !copilotExt.isActive) {
+        await copilotExt.activate();
+      }
       const models = await vscode.lm.selectChatModels({ vendor: "customendpoint" });
       if (Array.isArray(models) && models.length > 0) {
         return models.length;
       }
     } catch {
-      // Copilot extension may still be activating; retry fail-soft.
+      // Copilot extension may still be initializing; retry fail-soft.
     }
     if (attempt + 1 < maxAttempts) {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
