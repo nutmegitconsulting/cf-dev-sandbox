@@ -102,13 +102,13 @@ describe("interactive shell", () => {
 });
 
 describe("code TTL, leases, and parked wake gate", () => {
-  it("keeps headless idle at 10m and VS Code idle at 20m by default", () => {
+  it("keeps headless idle at 10m and VS Code idle at 60m by default", () => {
     expect(IDLE_LIMIT_MS).toBe(10 * 60_000);
-    expect(CODE_IDLE_LIMIT_MS).toBe(20 * 60_000);
-    expect(codeIdleLimitMs(undefined)).toBe(20 * 60_000);
+    expect(CODE_IDLE_LIMIT_MS).toBe(60 * 60_000);
+    expect(codeIdleLimitMs(undefined)).toBe(60 * 60_000);
     expect(codeIdleLimitMs("30")).toBe(30 * 60_000);
-    expect(codeIdleLimitMs("0")).toBe(20 * 60_000);
-    expect(codeIdleLimitMs("bad")).toBe(20 * 60_000);
+    expect(codeIdleLimitMs("0")).toBe(60 * 60_000);
+    expect(codeIdleLimitMs("bad")).toBe(60 * 60_000);
   });
 
   it("parses integer lease hours 1..10 only", () => {
@@ -143,7 +143,7 @@ describe("code TTL, leases, and parked wake gate", () => {
     const warning = leaseView({ leaseUntil: now + 60_000 }, now - 1000, CODE_IDLE_LIMIT_MS, now);
     expect(warning).toEqual({ stopsAt: now + 60_000, reason: "lease", warn: true, due: false });
 
-    const idle = leaseView({}, now - 15 * 60_000, CODE_IDLE_LIMIT_MS, now);
+    const idle = leaseView({}, now - 55 * 60_000, CODE_IDLE_LIMIT_MS, now);
     expect(idle).toEqual({
       stopsAt: now + 5 * 60_000,
       reason: "idle",
@@ -151,7 +151,7 @@ describe("code TTL, leases, and parked wake gate", () => {
       due: false,
     });
 
-    const due = leaseView({}, now - 25 * 60_000, CODE_IDLE_LIMIT_MS, now);
+    const due = leaseView({}, now - 65 * 60_000, CODE_IDLE_LIMIT_MS, now);
     expect(due.due).toBe(true);
   });
 

@@ -12,7 +12,7 @@ export const CHECK_INTERVAL_MS = MINUTE;
 /** A headless sandbox with no command for this long is saved and stopped. */
 export const IDLE_LIMIT_MS = 10 * MINUTE;
 /** A sandbox running VS Code with no real input for this long is saved and stopped. */
-export const CODE_IDLE_LIMIT_MS = 20 * MINUTE;
+export const CODE_IDLE_LIMIT_MS = 60 * MINUTE;
 /** Warn in the status bar when this much time remains before a lease or idle stop. */
 export const LEASE_WARNING_MS = 10 * MINUTE;
 /** Maximum manual keep-awake lease in hours. No hard session cap: active work stays up. */
@@ -136,7 +136,7 @@ export interface LeaseView {
   due: boolean;
 }
 
-/** Parses CODE_IDLE_MINUTES env var, falling back to CODE_IDLE_LIMIT_MS (20m). */
+/** Parses CODE_IDLE_MINUTES env var, falling back to CODE_IDLE_LIMIT_MS (60m). */
 export function codeIdleLimitMs(value: string | undefined): number {
   if (value === undefined || value.trim() === "") return CODE_IDLE_LIMIT_MS;
   const minutes = Number(value);
