@@ -17,6 +17,7 @@ vi.mock("cloudflare:workers", () => {
 });
 
 import { AiProxyGateway, DevSandbox, SandboxControlGateway } from "../src/index";
+import { TTL_EXT_JS_B64, TTL_EXT_PACKAGE_JSON_B64, TTL_EXT_VERSION } from "../src/ttl-extension";
 
 
 function fakeSandbox(options: {
@@ -371,11 +372,24 @@ describe("openvscode-server lazy-start, root proxy, and parked gate", () => {
     expect(codeStartScript).toContain("AI_PROXY_HOSTNAME");
     expect(codeStartScript).toContain("NODE_EXTRA_CA_CERTS");
     expect(codeStartScript).toContain("Default Dark Modern");
+    expect(codeStartScript).toContain("/opt/openvscode-server/extensions/af-sandbox-ttl");
+    expect(codeStartScript).toContain(`ext_ver="${TTL_EXT_VERSION}"`);
+    expect(codeStartScript).toContain(TTL_EXT_PACKAGE_JSON_B64);
     expect(fake.container.getTcpPort).toHaveBeenCalledWith(3000);
     expect(fake.storageMap.get("codeRunning")).toBe(true);
     expect(fake.storageMap.get("sandboxKey")).toBe("af-alice");
     const proxiedReq = (fake.portFetch.mock.calls[0] as unknown[] | undefined)?.[0] as Request | undefined;
     expect(proxiedReq?.url).toBe("http://sandbox/?folder=/workspace");
+
+    // Subsequent proxy requests fast-path without re-running the openvscode-server startup script.
+    const execCountAfterFirst = fake.execCalls.length;
+    const res2 = await fake.sandbox.fetch(
+      new Request("https://sandbox/static/app.js", {
+        headers: { "X-Sandbox-Surface": "code", "X-Sandbox-May-Start": "0" },
+      }),
+    );
+    expect(res2.status).toBe(200);
+    expect(fake.execCalls.length).toBe(execCountAfterFirst);
   });
 
   it("rewrites https://code-dev.hermes-test.app/... to http:// before getTcpPort(3000).fetch()", async () => {

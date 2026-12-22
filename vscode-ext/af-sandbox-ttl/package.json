@@ -3,15 +3,14 @@
   "displayName": "Agent Flare Sandbox TTL",
   "description": "Tracks real editor/terminal activity and manages sandbox keep-awake leases.",
   "publisher": "agent-flare",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "engines": {
     "vscode": "^1.85.0"
   },
   "categories": ["Other"],
   "activationEvents": ["onStartupFinished"],
   "main": "./extension.js",
-  "browser": "./extension.js",
-  "extensionKind": ["ui", "workspace"],
+  "extensionKind": ["workspace"],
   "contributes": {
     "commands": [
       {
