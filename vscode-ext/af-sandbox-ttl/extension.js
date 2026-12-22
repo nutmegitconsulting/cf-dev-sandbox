@@ -12,15 +12,41 @@ try {
 
 const ACTIVITY_INTERVAL_MS = 60_000;
 const STATUS_POLL_INTERVAL_MS = 60_000;
-const RENDER_TICK_INTERVAL_MS = 15_000;
-const IDLE_VISUAL_THRESHOLD_MS = 2 * 60_000;
+const RENDER_TICK_INTERVAL_MS = 10_000;
+const IDLE_VISUAL_THRESHOLD_MS = 60_000;
 const LEASE_WARNING_MS = 10 * 60_000;
+const URGENT_WARNING_MS = 2 * 60_000;
+const URGENT_STATUS_POLL_MS = 15_000;
 const MODEL_SYNC_INTERVAL_MS = 15 * 60_000;
 const MODEL_FETCH_TIMEOUT_MS = 5_000;
 const LEASE_HOURS = [1, 2, 4, 8, 10];
 const CF_AI_GROUP_NAME = "Cloudflare AI Gateway";
 const INTERNAL_AI_GROUP_NAME = "Internal AI";
 const MANAGED_GROUP_NAMES = new Set([CF_AI_GROUP_NAME, INTERNAL_AI_GROUP_NAME]);
+const USER_DOCUMENT_SCHEMES = new Set([
+  "file",
+  "untitled",
+  "vscode-remote",
+  "vscode-chat-input",
+  "vscode-interactive-input",
+]);
+
+function isUserDocument(doc) {
+  if (!doc || !doc.uri || typeof doc.uri.scheme !== "string") {
+    return false;
+  }
+  const scheme = doc.uri.scheme;
+  if (!USER_DOCUMENT_SCHEMES.has(scheme)) {
+    return false;
+  }
+  if (scheme === "file" || scheme === "vscode-remote") {
+    const docPath = String(doc.uri.fsPath || doc.uri.path || "");
+    if (docPath.includes("/.local/share/code-server/")) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function resolveBaseUrl() {
   if (typeof process !== "undefined" && process.env && process.env.AF_SANDBOX_RELAY_URL) {
@@ -280,6 +306,26 @@ function formatElapsed(ms) {
 }
 
 function formatStatusPresentation(data, localState = {}, now = Date.now()) {
+  if (localState.stopping === true || (data && data.stopping === true)) {
+    return {
+      state: "stopping",
+      text: "$(sync~spin) Sandbox: Saving & stopping…",
+      tooltip: "Sandbox is snapshotting and shutting down.",
+      backgroundColorId: "statusBarItem.errorBackground",
+      colorId: undefined,
+    };
+  }
+
+  if (!data && localState.initialized === false) {
+    return {
+      state: "checking",
+      text: "$(sync~spin) Sandbox: Checking…",
+      tooltip: "Checking sandbox TTL status…",
+      backgroundColorId: undefined,
+      colorId: undefined,
+    };
+  }
+
   if (!data) {
     return {
       state: "offline",
@@ -315,17 +361,27 @@ function formatStatusPresentation(data, localState = {}, now = Date.now()) {
   if (remaining <= 0) {
     return {
       state: "stopping",
-      text: "$(debug-pause) Sandbox: Stopping…",
-      tooltip: "Sandbox idle limit or lease reached — saving and stopping soon.",
-      backgroundColorId: "statusBarItem.warningBackground",
+      text: "$(sync~spin) Sandbox: Saving & stopping…",
+      tooltip: "Sandbox idle limit or lease reached — saving and stopping now.",
+      backgroundColorId: "statusBarItem.errorBackground",
       colorId: undefined,
     };
   }
 
   const rem = formatDurationCompact(remaining);
+  const urgent = remaining <= URGENT_WARNING_MS;
   const warn = Boolean(lease.warn || remaining <= LEASE_WARNING_MS);
 
   if (lease.reason === "lease") {
+    if (urgent) {
+      return {
+        state: "lease-urgent",
+        text: `$(warning) Sandbox: Lease ends in ${rem}!`,
+        tooltip: `Keep-awake lease ending in ${rem}. Click to extend or mark active.`,
+        backgroundColorId: "statusBarItem.errorBackground",
+        colorId: undefined,
+      };
+    }
     if (warn) {
       return {
         state: "lease-warn",
@@ -350,10 +406,18 @@ function formatStatusPresentation(data, localState = {}, now = Date.now()) {
     typeof localState.lastLocalActivityAt === "number" ? localState.lastLocalActivityAt : 0,
   );
   const idleForMs = lastAct > 0 ? Math.max(0, now - lastAct) : 0;
-  const isActive = Boolean(
-    data.busy || localState.dirty || (lastAct > 0 && idleForMs < IDLE_VISUAL_THRESHOLD_MS),
-  );
+  const isActive = Boolean(data.busy || (lastAct > 0 && idleForMs < IDLE_VISUAL_THRESHOLD_MS));
   const idleLabel = formatElapsed(idleForMs);
+
+  if (urgent && !isActive) {
+    return {
+      state: "idle-urgent",
+      text: `$(warning) Sandbox: Sleeping in ${rem}!`,
+      tooltip: `Idle for ${idleLabel}. Sandbox will save & stop in ${rem}. Click to keep awake or mark active.`,
+      backgroundColorId: "statusBarItem.errorBackground",
+      colorId: undefined,
+    };
+  }
 
   if (warn && !isActive) {
     return {
@@ -400,18 +464,93 @@ function activate(context) {
   let lastLocalActivityAt = 0;
   let lastStatusData = null;
   let sending = false;
+  let initialized = false;
+  let localStopping = false;
+  let submittingStop = false;
+  let lastStatusPollAt = 0;
+  let urgentNotifiedStopsAt = 0;
 
   const statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-  statusItem.text = "$(clock) Sandbox";
-  statusItem.tooltip = "Sandbox TTL & Keep-Awake Controls";
+  statusItem.text = "$(sync~spin) Sandbox: Checking…";
+  statusItem.tooltip = "Checking sandbox TTL status…";
   context.subscriptions.push(statusItem);
 
+  async function touchActiveNow() {
+    try {
+      const res = await apiFetch("/__af/code/activity", { method: "POST", body: {} });
+      if (res && res.ok) {
+        lastLocalActivityAt = Date.now();
+        lastSentAt = lastLocalActivityAt;
+        dirty = false;
+        urgentNotifiedStopsAt = 0;
+        await refreshStatus();
+      } else {
+        vscode.window.showErrorMessage("Failed to mark sandbox active.");
+      }
+    } catch {
+      vscode.window.showErrorMessage("Failed to mark sandbox active.");
+    }
+  }
+
+  async function extendLease(hours) {
+    try {
+      const res = await apiFetch("/__af/code/lease", {
+        method: "POST",
+        body: { hours },
+      });
+      if (res && res.ok) {
+        urgentNotifiedStopsAt = 0;
+        vscode.window.showInformationMessage(`Sandbox kept awake for ${hours}h.`);
+        await refreshStatus();
+      } else {
+        vscode.window.showErrorMessage("Failed to update sandbox keep-awake lease.");
+      }
+    } catch {
+      vscode.window.showErrorMessage("Failed to update sandbox keep-awake lease.");
+    }
+  }
+
   function renderStatus() {
-    const view = formatStatusPresentation(lastStatusData, { lastLocalActivityAt, dirty }, Date.now());
+    const now = Date.now();
+    const view = formatStatusPresentation(
+      lastStatusData,
+      { lastLocalActivityAt, initialized, stopping: localStopping },
+      now,
+    );
     statusItem.text = view.text;
     statusItem.tooltip = view.tooltip;
     statusItem.backgroundColor = view.backgroundColorId ? new vscode.ThemeColor(view.backgroundColorId) : undefined;
     statusItem.color = view.colorId ? new vscode.ThemeColor(view.colorId) : undefined;
+
+    if (view.state === "idle-urgent" || view.state === "lease-urgent") {
+      const stopsAt =
+        lastStatusData && lastStatusData.lease && typeof lastStatusData.lease.stopsAt === "number"
+          ? lastStatusData.lease.stopsAt
+          : 0;
+      if (stopsAt > 0 && urgentNotifiedStopsAt !== stopsAt) {
+        urgentNotifiedStopsAt = stopsAt;
+        const rem = formatDurationCompact(Math.max(0, stopsAt - now));
+        const msg =
+          view.state === "lease-urgent"
+            ? `Sandbox keep-awake lease ends in ${rem}.`
+            : `Sandbox has been idle and will save & sleep in ${rem}.`;
+        void Promise.resolve(
+          vscode.window.showWarningMessage(msg, "Keep awake 1h", "Mark Active Now"),
+        )
+          .then((choice) => {
+            if (choice === "Keep awake 1h") {
+              void extendLease(1);
+            } else if (choice === "Mark Active Now") {
+              void touchActiveNow();
+            }
+          })
+          .catch(() => {});
+      }
+    } else if (view.state === "active" || view.state === "lease") {
+      urgentNotifiedStopsAt = 0;
+    }
+
+    return view;
   }
 
   function markActive() {
@@ -428,10 +567,14 @@ function activate(context) {
     if (!dirty || sending) return;
     const now = Date.now();
     if (now - lastSentAt < ACTIVITY_INTERVAL_MS) return;
+    const activityAt = lastLocalActivityAt || now;
     dirty = false;
     sending = true;
     try {
-      const res = await apiFetch("/__af/code/activity", { method: "POST", body: {} });
+      const res = await apiFetch("/__af/code/activity", {
+        method: "POST",
+        body: { at: activityAt },
+      });
       if (res && res.ok) {
         lastSentAt = Date.now();
         void refreshStatus();
@@ -444,17 +587,28 @@ function activate(context) {
   }
 
   async function refreshStatus() {
+    lastStatusPollAt = Date.now();
     try {
       const res = await apiFetch("/__af/code/status", { method: "GET" });
       if (!res || !res.ok) {
         lastStatusData = null;
-        renderStatus();
         return;
       }
       lastStatusData = await res.json();
-      renderStatus();
+      if (
+        !submittingStop &&
+        lastStatusData &&
+        !lastStatusData.stopping &&
+        !lastStatusData.parked &&
+        lastStatusData.running !== false
+      ) {
+        localStopping = false;
+      }
     } catch {
       lastStatusData = null;
+    } finally {
+      initialized = true;
+      lastStatusPollAt = Date.now();
       renderStatus();
     }
   }
@@ -467,12 +621,14 @@ function activate(context) {
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeTextDocument((event) => {
-      if (event.contentChanges && event.contentChanges.length > 0) {
+      if (event && event.contentChanges && event.contentChanges.length > 0 && isUserDocument(event.document)) {
         markActive();
       }
     }),
-    vscode.workspace.onDidSaveTextDocument(() => {
-      markActive();
+    vscode.workspace.onDidSaveTextDocument((doc) => {
+      if (isUserDocument(doc)) {
+        markActive();
+      }
     }),
     vscode.workspace.onDidCreateFiles(() => {
       markActive();
@@ -483,11 +639,22 @@ function activate(context) {
     vscode.workspace.onDidRenameFiles(() => {
       markActive();
     }),
-    vscode.window.onDidChangeTextEditorSelection(() => {
-      markActive();
+    vscode.window.onDidChangeTextEditorSelection((event) => {
+      if (!event || !event.textEditor || !isUserDocument(event.textEditor.document)) {
+        return;
+      }
+      const kindEnum = vscode.TextEditorSelectionChangeKind;
+      const isUserSelection = kindEnum
+        ? event.kind === kindEnum.Keyboard || event.kind === kindEnum.Mouse
+        : event.kind !== undefined;
+      if (isUserSelection) {
+        markActive();
+      }
     }),
-    vscode.window.onDidChangeActiveTextEditor(() => {
-      markActive();
+    vscode.window.onDidChangeActiveTextEditor((editor) => {
+      if (editor && isUserDocument(editor.document)) {
+        markActive();
+      }
     }),
     vscode.window.onDidOpenTerminal(() => {
       markActive();
@@ -504,7 +671,10 @@ function activate(context) {
       vscode.window,
       "onDidChangeWindowState",
       (state) => {
-        if (state && state.focused) markActive();
+        if (state && state.focused) {
+          renderStatus();
+          void refreshStatus();
+        }
       },
     ],
     [vscode.window, "onDidStartTerminalShellExecution", () => markActive()],
@@ -570,46 +740,30 @@ function activate(context) {
     if (!picked) return;
 
     if (picked.action === "touch") {
-      try {
-        const res = await apiFetch("/__af/code/activity", { method: "POST", body: {} });
-        if (res && res.ok) {
-          lastLocalActivityAt = Date.now();
-          lastSentAt = lastLocalActivityAt;
-          dirty = false;
-          await refreshStatus();
-        } else {
-          vscode.window.showErrorMessage("Failed to mark sandbox active.");
-        }
-      } catch {
-        vscode.window.showErrorMessage("Failed to mark sandbox active.");
-      }
+      await touchActiveNow();
     } else if (picked.action === "lease") {
-      try {
-        const res = await apiFetch("/__af/code/lease", {
-          method: "POST",
-          body: { hours: picked.hours },
-        });
-        if (res && res.ok) {
-          vscode.window.showInformationMessage(`Sandbox kept awake for ${picked.hours}h.`);
-          await refreshStatus();
-        } else {
-          vscode.window.showErrorMessage("Failed to update sandbox keep-awake lease.");
-        }
-      } catch {
-        vscode.window.showErrorMessage("Failed to update sandbox keep-awake lease.");
-      }
+      await extendLease(picked.hours);
     } else if (picked.action === "refreshModels") {
       await runRefreshModels();
     } else if (picked.action === "stop") {
+      submittingStop = true;
+      localStopping = true;
+      renderStatus();
       try {
         const res = await apiFetch("/__af/code/stop", { method: "POST", body: {} });
         if (res && res.ok) {
           vscode.window.showInformationMessage("Sandbox is saving and stopping.");
         } else {
+          localStopping = false;
+          renderStatus();
           vscode.window.showErrorMessage("Failed to stop sandbox.");
         }
       } catch {
+        localStopping = false;
+        renderStatus();
         vscode.window.showErrorMessage("Failed to stop sandbox.");
+      } finally {
+        submittingStop = false;
       }
     } else if (picked.action === "hermes" && hermesUrl) {
       await vscode.env.openExternal(vscode.Uri.parse(hermesUrl));
@@ -626,7 +780,13 @@ function activate(context) {
     void refreshStatus();
   }, STATUS_POLL_INTERVAL_MS);
   const renderTimer = setInterval(() => {
-    renderStatus();
+    const view = renderStatus();
+    if (
+      (view.state === "idle-urgent" || view.state === "lease-urgent" || view.state === "stopping") &&
+      Date.now() - lastStatusPollAt >= URGENT_STATUS_POLL_MS
+    ) {
+      void refreshStatus();
+    }
   }, RENDER_TICK_INTERVAL_MS);
   const modelSyncTimer = setInterval(() => {
     void syncAiModels();
@@ -656,5 +816,6 @@ module.exports = {
   formatStatusPresentation,
   formatDurationCompact,
   formatElapsed,
+  isUserDocument,
   MANAGED_GROUP_NAMES,
 };

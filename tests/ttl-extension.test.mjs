@@ -153,9 +153,9 @@ describe("af-sandbox-ttl extension parity", () => {
     }
   });
 
-  it("formats active, idle, warning, lease, asleep, stopping, and offline status bar states clearly", () => {
+  it("formats checking, active, idle, warning, urgent, lease, asleep, stopping, and offline status bar states clearly", () => {
     const extPath = resolve(process.cwd(), "vscode-ext/af-sandbox-ttl/extension.js");
-    const { formatStatusPresentation, formatDurationCompact } = require(extPath);
+    const { formatStatusPresentation, formatDurationCompact, isUserDocument } = require(extPath);
     const now = 1_700_000_000_000;
     const min = 60_000;
 
@@ -164,7 +164,14 @@ describe("af-sandbox-ttl extension parity", () => {
     expect(formatDurationCompact(65 * min)).toBe("1h 5m");
     expect(formatDurationCompact(30_000)).toBe("<1m");
 
-    expect(formatStatusPresentation(null, {}, now)).toMatchObject({
+    expect(formatStatusPresentation(null, { initialized: false }, now)).toMatchObject({
+      state: "checking",
+      text: "$(sync~spin) Sandbox: Checking…",
+      backgroundColorId: undefined,
+      colorId: undefined,
+    });
+
+    expect(formatStatusPresentation(null, { initialized: true }, now)).toMatchObject({
       state: "offline",
       text: "$(error) Sandbox: Offline",
       backgroundColorId: "statusBarItem.errorBackground",
@@ -178,14 +185,38 @@ describe("af-sandbox-ttl extension parity", () => {
 
     expect(
       formatStatusPresentation(
+        { running: true, parked: false, stopping: true, lease: { stopsAt: now + 5 * min, reason: "idle", warn: true } },
+        {},
+        now,
+      ),
+    ).toMatchObject({
+      state: "stopping",
+      text: "$(sync~spin) Sandbox: Saving & stopping…",
+      backgroundColorId: "statusBarItem.errorBackground",
+    });
+
+    expect(
+      formatStatusPresentation(
+        { running: true, parked: false, lease: { stopsAt: now + 5 * min, reason: "idle", warn: true } },
+        { stopping: true },
+        now,
+      ),
+    ).toMatchObject({
+      state: "stopping",
+      text: "$(sync~spin) Sandbox: Saving & stopping…",
+      backgroundColorId: "statusBarItem.errorBackground",
+    });
+
+    expect(
+      formatStatusPresentation(
         { running: true, parked: false, lease: { stopsAt: now - 1000, reason: "idle", warn: true } },
         {},
         now,
       ),
     ).toMatchObject({
       state: "stopping",
-      text: "$(debug-pause) Sandbox: Stopping…",
-      backgroundColorId: "statusBarItem.warningBackground",
+      text: "$(sync~spin) Sandbox: Saving & stopping…",
+      backgroundColorId: "statusBarItem.errorBackground",
     });
 
     expect(
@@ -203,6 +234,24 @@ describe("af-sandbox-ttl extension parity", () => {
       state: "active",
       text: "$(pulse) Sandbox: Active · 59m",
       colorId: "charts.green",
+    });
+
+    // Transitions to yellow Idle after >= 60s even if localState.dirty is still true.
+    expect(
+      formatStatusPresentation(
+        {
+          running: true,
+          parked: false,
+          last_activity: now - 65_000,
+          lease: { stopsAt: now + 58 * min + 55_000, reason: "idle", warn: false },
+        },
+        { dirty: true },
+        now,
+      ),
+    ).toMatchObject({
+      state: "idle",
+      text: "$(clock) Sandbox: Idle 1m · sleeps in 58m",
+      colorId: "charts.yellow",
     });
 
     expect(
@@ -244,6 +293,23 @@ describe("af-sandbox-ttl extension parity", () => {
         {
           running: true,
           parked: false,
+          last_activity: now - 58 * min - 30_000,
+          lease: { stopsAt: now + 90_000, reason: "idle", warn: true },
+        },
+        {},
+        now,
+      ),
+    ).toMatchObject({
+      state: "idle-urgent",
+      text: "$(warning) Sandbox: Sleeping in 1m!",
+      backgroundColorId: "statusBarItem.errorBackground",
+    });
+
+    expect(
+      formatStatusPresentation(
+        {
+          running: true,
+          parked: false,
           lease: { stopsAt: now + 2 * 60 * min, reason: "lease", warn: false },
         },
         {},
@@ -270,5 +336,35 @@ describe("af-sandbox-ttl extension parity", () => {
       text: "$(warning) Sandbox: Lease · 5m left",
       backgroundColorId: "statusBarItem.warningBackground",
     });
+
+    expect(
+      formatStatusPresentation(
+        {
+          running: true,
+          parked: false,
+          lease: { stopsAt: now + 90_000, reason: "lease", warn: true },
+        },
+        {},
+        now,
+      ),
+    ).toMatchObject({
+      state: "lease-urgent",
+      text: "$(warning) Sandbox: Lease ends in 1m!",
+      backgroundColorId: "statusBarItem.errorBackground",
+    });
+
+    expect(isUserDocument({ uri: { scheme: "file", path: "/workspace/app.ts" } })).toBe(true);
+    expect(isUserDocument({ uri: { scheme: "untitled", path: "Untitled-1" } })).toBe(true);
+    expect(isUserDocument({ uri: { scheme: "vscode-remote", path: "/workspace/README.md" } })).toBe(true);
+    expect(isUserDocument({ uri: { scheme: "vscode-chat-input", path: "/input" } })).toBe(true);
+    expect(isUserDocument({ uri: { scheme: "output", path: "extension-output" } })).toBe(false);
+    expect(isUserDocument({ uri: { scheme: "git", path: "/workspace/app.ts" } })).toBe(false);
+    expect(isUserDocument({ uri: { scheme: "vscode-userdata", path: "/User/settings.json" } })).toBe(false);
+    expect(
+      isUserDocument({
+        uri: { scheme: "file", path: "/root/.local/share/code-server/User/chatLanguageModels.json" },
+      }),
+    ).toBe(false);
+    expect(isUserDocument(null)).toBe(false);
   });
 });
