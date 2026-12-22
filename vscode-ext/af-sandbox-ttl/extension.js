@@ -12,6 +12,9 @@ try {
 
 const ACTIVITY_INTERVAL_MS = 60_000;
 const STATUS_POLL_INTERVAL_MS = 60_000;
+const RENDER_TICK_INTERVAL_MS = 15_000;
+const IDLE_VISUAL_THRESHOLD_MS = 2 * 60_000;
+const LEASE_WARNING_MS = 10 * 60_000;
 const MODEL_SYNC_INTERVAL_MS = 15 * 60_000;
 const MODEL_FETCH_TIMEOUT_MS = 5_000;
 const LEASE_HOURS = [1, 2, 4, 8, 10];
@@ -257,13 +260,129 @@ async function apiFetch(apiPath, options = {}) {
   });
 }
 
-function formatRemaining(ms) {
-  if (ms <= 0) return "stopping soon";
-  const totalMinutes = Math.ceil(ms / 60_000);
-  if (totalMinutes < 60) return `${totalMinutes}m left`;
+function formatDurationCompact(ms) {
+  if (ms <= 0) return "0m";
+  if (ms < 60_000) return "<1m";
+  const totalMinutes = Math.floor(ms / 60_000);
+  if (totalMinutes < 60) return `${totalMinutes}m`;
   const hours = Math.floor(totalMinutes / 60);
   const mins = totalMinutes % 60;
-  return mins > 0 ? `${hours}h ${mins}m left` : `${hours}h left`;
+  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+}
+
+function formatElapsed(ms) {
+  if (ms < 60_000) return "<1m";
+  const totalMinutes = Math.floor(ms / 60_000);
+  if (totalMinutes < 60) return `${totalMinutes}m`;
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+}
+
+function formatStatusPresentation(data, localState = {}, now = Date.now()) {
+  if (!data) {
+    return {
+      state: "offline",
+      text: "$(error) Sandbox: Offline",
+      tooltip: "Sandbox TTL status unavailable - click for controls.",
+      backgroundColorId: "statusBarItem.errorBackground",
+      colorId: undefined,
+    };
+  }
+
+  if (data.parked === true || data.running === false) {
+    return {
+      state: "asleep",
+      text: "$(circle-slash) Sandbox: Asleep",
+      tooltip: "Sandbox is saved and asleep. Click for sandbox controls.",
+      backgroundColorId: "statusBarItem.warningBackground",
+      colorId: undefined,
+    };
+  }
+
+  const lease = data.lease;
+  if (!lease || typeof lease.stopsAt !== "number") {
+    return {
+      state: "unknown",
+      text: "$(clock) Sandbox",
+      tooltip: "Sandbox TTL & Keep-Awake Controls",
+      backgroundColorId: undefined,
+      colorId: undefined,
+    };
+  }
+
+  const remaining = lease.stopsAt - now;
+  if (remaining <= 0) {
+    return {
+      state: "stopping",
+      text: "$(debug-pause) Sandbox: Stopping…",
+      tooltip: "Sandbox idle limit or lease reached — saving and stopping soon.",
+      backgroundColorId: "statusBarItem.warningBackground",
+      colorId: undefined,
+    };
+  }
+
+  const rem = formatDurationCompact(remaining);
+  const warn = Boolean(lease.warn || remaining <= LEASE_WARNING_MS);
+
+  if (lease.reason === "lease") {
+    if (warn) {
+      return {
+        state: "lease-warn",
+        text: `$(warning) Sandbox: Lease · ${rem} left`,
+        tooltip: `Keep-awake lease ending soon (${rem} left). Click for sandbox controls.`,
+        backgroundColorId: "statusBarItem.warningBackground",
+        colorId: undefined,
+      };
+    }
+    return {
+      state: "lease",
+      text: `$(shield) Sandbox: Awake ${rem}`,
+      tooltip: `Keep-awake lease active (${rem} left). Click for sandbox controls.`,
+      backgroundColorId: undefined,
+      colorId: "charts.blue",
+    };
+  }
+
+  const lastAct = Math.max(
+    typeof data.last_code_activity === "number" ? data.last_code_activity : 0,
+    typeof data.last_activity === "number" ? data.last_activity : 0,
+    typeof localState.lastLocalActivityAt === "number" ? localState.lastLocalActivityAt : 0,
+  );
+  const idleForMs = lastAct > 0 ? Math.max(0, now - lastAct) : 0;
+  const isActive = Boolean(
+    data.busy || localState.dirty || (lastAct > 0 && idleForMs < IDLE_VISUAL_THRESHOLD_MS),
+  );
+  const idleLabel = formatElapsed(idleForMs);
+
+  if (warn && !isActive) {
+    return {
+      state: "idle-warn",
+      text: `$(warning) Sandbox: Idle · sleeps in ${rem}`,
+      tooltip: `Idle for ${idleLabel}. Sleeping in ${rem}. Click for sandbox controls.`,
+      backgroundColorId: "statusBarItem.warningBackground",
+      colorId: undefined,
+    };
+  }
+
+  if (!isActive) {
+    return {
+      state: "idle",
+      text: `$(clock) Sandbox: Idle ${idleLabel} · sleeps in ${rem}`,
+      tooltip: `No recent editor/terminal activity for ${idleLabel}. Sleeps in ${rem}. Click for controls.`,
+      backgroundColorId: undefined,
+      colorId: "charts.yellow",
+    };
+  }
+
+  const activeAge = lastAct > 0 ? `last activity ${idleLabel} ago` : "activity detected";
+  return {
+    state: "active",
+    text: `$(pulse) Sandbox: Active · ${rem}`,
+    tooltip: `Sandbox active (${activeAge}). Idle sleep in ${rem}. Click for controls.`,
+    backgroundColorId: undefined,
+    colorId: "charts.green",
+  };
 }
 
 function formatSyncSummary(results) {
@@ -278,6 +397,8 @@ function activate(context) {
 
   let dirty = false;
   let lastSentAt = 0;
+  let lastLocalActivityAt = 0;
+  let lastStatusData = null;
   let sending = false;
 
   const statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
@@ -285,9 +406,19 @@ function activate(context) {
   statusItem.tooltip = "Sandbox TTL & Keep-Awake Controls";
   context.subscriptions.push(statusItem);
 
+  function renderStatus() {
+    const view = formatStatusPresentation(lastStatusData, { lastLocalActivityAt, dirty }, Date.now());
+    statusItem.text = view.text;
+    statusItem.tooltip = view.tooltip;
+    statusItem.backgroundColor = view.backgroundColorId ? new vscode.ThemeColor(view.backgroundColorId) : undefined;
+    statusItem.color = view.colorId ? new vscode.ThemeColor(view.colorId) : undefined;
+  }
+
   function markActive() {
-    dirty = true;
     const now = Date.now();
+    lastLocalActivityAt = now;
+    dirty = true;
+    renderStatus();
     if (!sending && now - lastSentAt >= ACTIVITY_INTERVAL_MS) {
       void flushActivity();
     }
@@ -303,6 +434,7 @@ function activate(context) {
       const res = await apiFetch("/__af/code/activity", { method: "POST", body: {} });
       if (res && res.ok) {
         lastSentAt = Date.now();
+        void refreshStatus();
       }
     } catch {
       // Fail-soft: network errors must not disrupt the editor.
@@ -315,33 +447,15 @@ function activate(context) {
     try {
       const res = await apiFetch("/__af/code/status", { method: "GET" });
       if (!res || !res.ok) {
-        statusItem.text = "$(clock) Sandbox";
-        statusItem.backgroundColor = undefined;
-        statusItem.tooltip = "Sandbox TTL status unavailable - click for controls.";
+        lastStatusData = null;
+        renderStatus();
         return;
       }
-      const data = await res.json();
-      const lease = data && data.lease;
-      if (lease && typeof lease.stopsAt === "number") {
-        const remaining = lease.stopsAt - Date.now();
-        const icon = lease.warn ? "$(warning)" : lease.reason === "lease" ? "$(shield)" : "$(clock)";
-        const label = formatRemaining(remaining);
-        statusItem.text = `${icon} Sandbox: ${label}`;
-        statusItem.backgroundColor = lease.warn
-          ? new vscode.ThemeColor("statusBarItem.warningBackground")
-          : undefined;
-        statusItem.tooltip =
-          lease.reason === "lease"
-            ? `Keep-awake lease active (${label}). Click for sandbox controls.`
-            : `Idle timeout (${label}). Click for sandbox controls.`;
-      } else {
-        statusItem.text = "$(clock) Sandbox";
-        statusItem.backgroundColor = undefined;
-      }
+      lastStatusData = await res.json();
+      renderStatus();
     } catch {
-      statusItem.text = "$(clock) Sandbox";
-      statusItem.backgroundColor = undefined;
-      statusItem.tooltip = "Sandbox TTL status unavailable - click for controls.";
+      lastStatusData = null;
+      renderStatus();
     }
   }
 
@@ -418,6 +532,11 @@ function activate(context) {
 
   const menuCmd = vscode.commands.registerCommand("afSandboxTtl.openMenu", async () => {
     const items = [
+      {
+        label: "$(pulse) Mark Active Now",
+        description: "Reset the idle countdown now",
+        action: "touch",
+      },
       ...LEASE_HOURS.map((hours) => ({
         label: `$(shield) Keep awake ${hours}h`,
         description: `Hold off idle sleep for ${hours} hour${hours === 1 ? "" : "s"}`,
@@ -450,7 +569,21 @@ function activate(context) {
     });
     if (!picked) return;
 
-    if (picked.action === "lease") {
+    if (picked.action === "touch") {
+      try {
+        const res = await apiFetch("/__af/code/activity", { method: "POST", body: {} });
+        if (res && res.ok) {
+          lastLocalActivityAt = Date.now();
+          lastSentAt = lastLocalActivityAt;
+          dirty = false;
+          await refreshStatus();
+        } else {
+          vscode.window.showErrorMessage("Failed to mark sandbox active.");
+        }
+      } catch {
+        vscode.window.showErrorMessage("Failed to mark sandbox active.");
+      }
+    } else if (picked.action === "lease") {
       try {
         const res = await apiFetch("/__af/code/lease", {
           method: "POST",
@@ -492,6 +625,9 @@ function activate(context) {
   const statusTimer = setInterval(() => {
     void refreshStatus();
   }, STATUS_POLL_INTERVAL_MS);
+  const renderTimer = setInterval(() => {
+    renderStatus();
+  }, RENDER_TICK_INTERVAL_MS);
   const modelSyncTimer = setInterval(() => {
     void syncAiModels();
   }, MODEL_SYNC_INTERVAL_MS);
@@ -500,6 +636,7 @@ function activate(context) {
     dispose() {
       clearInterval(activityTimer);
       clearInterval(statusTimer);
+      clearInterval(renderTimer);
       clearInterval(modelSyncTimer);
     },
   });
@@ -516,5 +653,8 @@ module.exports = {
   syncAiModels,
   primeLanguageModels,
   buildManagedGroups,
+  formatStatusPresentation,
+  formatDurationCompact,
+  formatElapsed,
   MANAGED_GROUP_NAMES,
 };
