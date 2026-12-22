@@ -81,7 +81,12 @@ function activate(context) {
   async function refreshStatus() {
     try {
       const res = await apiFetch("/__af/code/status", { method: "GET" });
-      if (!res || !res.ok) return;
+      if (!res || !res.ok) {
+        statusItem.text = "$(clock) Sandbox";
+        statusItem.backgroundColor = undefined;
+        statusItem.tooltip = "Sandbox TTL status unavailable - click for controls.";
+        return;
+      }
       const data = await res.json();
       const lease = data && data.lease;
       if (lease && typeof lease.stopsAt === "number") {
@@ -89,15 +94,21 @@ function activate(context) {
         const icon = lease.warn ? "$(warning)" : lease.reason === "lease" ? "$(shield)" : "$(clock)";
         const label = formatRemaining(remaining);
         statusItem.text = `${icon} Sandbox: ${label}`;
+        statusItem.backgroundColor = lease.warn
+          ? new vscode.ThemeColor("statusBarItem.warningBackground")
+          : undefined;
         statusItem.tooltip =
           lease.reason === "lease"
             ? `Keep-awake lease active (${label}). Click for sandbox controls.`
             : `Idle timeout (${label}). Click for sandbox controls.`;
       } else {
         statusItem.text = "$(clock) Sandbox";
+        statusItem.backgroundColor = undefined;
       }
     } catch {
-      // Ignore transient poll errors.
+      statusItem.text = "$(clock) Sandbox";
+      statusItem.backgroundColor = undefined;
+      statusItem.tooltip = "Sandbox TTL status unavailable - click for controls.";
     }
   }
 
@@ -110,7 +121,13 @@ function activate(context) {
     vscode.window.onDidChangeTextEditorSelection(() => {
       markActive();
     }),
+    vscode.window.onDidChangeActiveTextEditor(() => {
+      markActive();
+    }),
     vscode.window.onDidOpenTerminal(() => {
+      markActive();
+    }),
+    vscode.window.onDidChangeActiveTerminal(() => {
       markActive();
     }),
   );

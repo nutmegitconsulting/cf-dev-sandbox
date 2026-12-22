@@ -46,6 +46,11 @@ import {
   validKey,
   wakeBlockReason,
 } from "./schedule";
+import {
+  TTL_EXT_JS_B64,
+  TTL_EXT_PACKAGE_JSON_B64,
+  TTL_EXT_VERSION,
+} from "./ttl-extension";
 
 export interface Env {
   DEV_SANDBOX: DurableObjectNamespace<DevSandbox>;
@@ -196,6 +201,8 @@ export class DevSandbox extends DurableObject<Env> {
   /** Open interactive shells. They live in memory only: a Durable Object restart closes them. */
   private ptys = new Set<PtySession>();
   private ptyActivityWritten = 0;
+  /** True once ensureCodeServer() has verified openvscode-server & af-sandbox-ttl in this DO instance. */
+  private codeEnsured = false;
 
   /** A command is in flight, or someone is typing in or reading from a shell. */
   private inUse(now = Date.now()): boolean {
@@ -381,6 +388,7 @@ export class DevSandbox extends DurableObject<Env> {
       instance: (this.env.SANDBOX_INSTANCE || "lite") as Instance,
     });
     // A restore resets the snapshot's 30 days. With no snapshot, nothing is on disk worth saving yet.
+    this.codeEnsured = false;
     await this.ctx.storage.put(
       snapshotId ? { snapshotAnchor: now, savedAt: now, codeRunning: false } : { savedAt: now, codeRunning: false },
     );
@@ -427,7 +435,24 @@ export class DevSandbox extends DurableObject<Env> {
         "fi",
         "mkdir -p /root/.openvscode-server/data/Machine",
         `node -e 'const fs=require("fs"),p="/root/.openvscode-server/data/Machine/settings.json";let s={};try{s=JSON.parse(fs.readFileSync(p,"utf8"))}catch{}if(s["workbench.colorTheme"]===undefined){s["workbench.colorTheme"]="Default Dark Modern";fs.writeFileSync(p,JSON.stringify(s,null,2)+"\\n")}'`,
+        'ext_dir="/opt/openvscode-server/extensions/af-sandbox-ttl"',
+        `ext_ver="${TTL_EXT_VERSION}"`,
+        "ext_changed=0",
+        'if [ "$(cat "$ext_dir/.af-version" 2>/dev/null || true)" != "$ext_ver" ] || [ ! -f "$ext_dir/extension.js" ] || [ ! -f "$ext_dir/package.json" ]; then',
+        '  mkdir -p "$ext_dir"',
+        `  printf '%s' '${TTL_EXT_PACKAGE_JSON_B64}' | base64 -d > "$ext_dir/package.json"`,
+        `  printf '%s' '${TTL_EXT_JS_B64}' | base64 -d > "$ext_dir/extension.js"`,
+        '  printf \'%s\\n\' "$ext_ver" > "$ext_dir/.af-version"',
+        "  ext_changed=1",
+        "fi",
         `check_port() { node -e "require('net').connect(${CODE_PORT},'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))" 2>/dev/null; }`,
+        'if [ "$ext_changed" = "1" ] && check_port; then',
+        "  pkill -f '/opt/openvscode-server/out/server-main.js' 2>/dev/null || pkill -f 'openvscode-server' 2>/dev/null || true",
+        "  for i in $(seq 1 20); do",
+        "    if ! check_port; then break; fi",
+        "    sleep 0.25",
+        "  done",
+        "fi",
         "if ! check_port; then",
         `  export AF_SANDBOX_RELAY_URL="http://${SANDBOX_CTL_INTERNAL_HOST}"`,
         `  export AI_PROXY_HOSTNAME="${this.aiProxyHostname}"`,
@@ -452,6 +477,7 @@ export class DevSandbox extends DurableObject<Env> {
 
       const now = Date.now();
       const s = await this.state();
+      this.codeEnsured = true;
       await this.ctx.storage.put({
         codeRunning: true,
         ...(s.lastActivity ? {} : { lastActivity: now }),
@@ -567,8 +593,17 @@ export class DevSandbox extends DurableObject<Env> {
       if (idle && !usedDuringSave) {
         this.closePtys("the sandbox stopped after inactivity");
         await container.destroy("idle");
+        this.codeEnsured = false;
         await this.ctx.storage.put({ parked: true, codeRunning: false });
         await this.ctx.storage.delete("leaseUntil");
+        console.log(
+          JSON.stringify({
+            event: "idle.stop",
+            codeRunning: Boolean(s.codeRunning),
+            idleMs: now - activityAt,
+            idleLimit,
+          }),
+        );
         await this.scheduleKeepalive();
         return;
       }
@@ -618,12 +653,17 @@ export class DevSandbox extends DurableObject<Env> {
     if (blocked) {
       return json({ state: blocked }, 503);
     }
-    const container = await this.ensureCodeServer();
+    const container = running && s.codeRunning && this.codeEnsured ? this.container : await this.ensureCodeServer();
     const upstreamUrl = new URL(request.url);
     if (upstreamUrl.protocol === "https:") {
       upstreamUrl.protocol = "http:";
     }
-    return container.getTcpPort(CODE_PORT).fetch(new Request(upstreamUrl.toString(), request));
+    try {
+      return await container.getTcpPort(CODE_PORT).fetch(new Request(upstreamUrl.toString(), request));
+    } catch (err) {
+      this.codeEnsured = false;
+      throw err;
+    }
   }
 
   private async codeActivity(): Promise<Response> {
@@ -683,6 +723,7 @@ export class DevSandbox extends DurableObject<Env> {
         this.closePtys("the sandbox was stopped");
         await this.container.destroy("user-stop");
       }
+      this.codeEnsured = false;
       await this.ctx.storage.put({ parked: true, codeRunning: false });
       await this.ctx.storage.delete("leaseUntil");
       await this.ctx.storage.delete("keepaliveUntil");
@@ -890,6 +931,7 @@ export class DevSandbox extends DurableObject<Env> {
     await this.exclusive(async () => {
       this.closePtys("the sandbox was reset");
       if (this.container.running) await this.container.destroy("reset");
+      this.codeEnsured = false;
       await this.ctx.storage.deleteAll();
       await this.ctx.storage.deleteAlarm();
     });
