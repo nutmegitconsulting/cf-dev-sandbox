@@ -3,7 +3,7 @@
   "displayName": "Agent Flare Sandbox TTL",
   "description": "Tracks real editor/terminal activity and manages sandbox keep-awake leases.",
   "publisher": "agent-flare",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "engines": {
     "vscode": "^1.85.0"
   },
