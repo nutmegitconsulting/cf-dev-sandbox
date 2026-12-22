@@ -368,7 +368,7 @@ describe("openvscode-server lazy-start, root proxy, and parked gate", () => {
     expect(fake.container.start).toHaveBeenCalledTimes(1);
     const codeStartScript = fake.execCalls.find((argv) => (argv[2] ?? "").includes("openvscode-server"))?.[2] ?? "";
     expect(codeStartScript).toContain("/opt/openvscode-server/bin/openvscode-server");
-    expect(codeStartScript).toContain("--port 3000 --without-connection-token --default-folder /workspace");
+    expect(codeStartScript).toContain("--port 3000 --without-connection-token --disable-workspace-trust --default-folder /workspace");
     expect(codeStartScript).toContain("AI_PROXY_HOSTNAME");
     expect(codeStartScript).toContain("NODE_EXTRA_CA_CERTS");
     expect(codeStartScript).toContain("Default Dark Modern");
