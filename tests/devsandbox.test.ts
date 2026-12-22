@@ -225,7 +225,7 @@ describe("local inference VPC intercept", () => {
 });
 
 describe("HTTPS AI proxy outbound intercept & AiProxyGateway", () => {
-  it("registers interceptOutboundHttps(cf-aig-proxy.dev) BEFORE container.start() and runs trust-cf-ca.sh after boot", async () => {
+  it("registers interceptOutboundHttps(cf-aig-proxy.dev) BEFORE container.start() and runs inline CA trust after boot", async () => {
     const fake = fakeSandbox({ running: false, withAiProxy: true });
     await (fake.sandbox as any).boot();
 
@@ -235,7 +235,9 @@ describe("HTTPS AI proxy outbound intercept & AiProxyGateway", () => {
     const startIdx = fake.events.indexOf("container.start");
     expect(interceptIdx).toBeGreaterThanOrEqual(0);
     expect(startIdx).toBeGreaterThan(interceptIdx);
-    expect(fake.execCalls.some((argv) => (argv[2] ?? "").includes("trust-cf-ca.sh"))).toBe(true);
+    const caCmd = fake.execCalls.find((argv) => (argv[2] ?? "").includes("cloudflare-containers-ca.crt"))?.[2] ?? "";
+    expect(caCmd).toContain("update-ca-certificates");
+    expect(caCmd).toContain("trust-cf-ca.sh");
   });
 
   it("supports custom AI_PROXY_HOSTNAME", async () => {
@@ -384,6 +386,9 @@ describe("code-server lazy-start, root proxy, and parked gate", () => {
     expect(codeStartScript).toContain("builtinChatExtensionEnablementMigration");
     expect(codeStartScript).toContain("extensionsIdentifiers/disabled");
     expect(codeStartScript).toContain('"$state_needs_fix" = "1"');
+    expect(codeStartScript).toContain("cloudflare-containers-ca.crt");
+    expect(codeStartScript).toContain("update-ca-certificates");
+    expect(codeStartScript).toContain('"$ca_changed" = "1"');
     expect(codeStartScript).toContain("/opt/code-server/lib/vscode/extensions/af-sandbox-ttl");
     expect(codeStartScript).toContain("syncAiModels()");
     expect(codeStartScript).toContain(`ext_ver="${TTL_EXT_VERSION}"`);

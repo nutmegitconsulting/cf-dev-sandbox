@@ -356,17 +356,29 @@ export class DevSandbox extends DurableObject<Env> {
 
   /**
    * Refreshes the system CA trust store from Cloudflare's ephemeral outbound-HTTPS CA mount
-   * on every boot/restore (snapshots persist /usr/local/share/ca-certificates/). Fail-soft.
+   * on every boot/restore (snapshots persist /usr/local/share/ca-certificates/). Works even on
+   * older snapshots that predate /usr/local/bin/trust-cf-ca.sh. Fail-soft.
    */
   private async trustCloudflareCa(): Promise<void> {
     const container = this.ctx.container;
     if (!container || typeof container.exec !== "function") return;
     try {
-      const proc = await container.exec([
-        "sh",
-        "-c",
-        "[ -x /usr/local/bin/trust-cf-ca.sh ] && /usr/local/bin/trust-cf-ca.sh || true",
-      ]);
+      const caScript = [
+        "if [ ! -f /usr/local/bin/trust-cf-ca.sh ]; then",
+        "  mkdir -p /usr/local/bin /usr/local/share/ca-certificates",
+        "  printf '#!/bin/sh\\nif [ -s /etc/cloudflare/certs/cloudflare-containers-ca.crt ]; then\\n  mkdir -p /usr/local/share/ca-certificates\\n  cp /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-container.crt\\n  update-ca-certificates >/dev/null 2>&1 || true\\nfi\\n' > /usr/local/bin/trust-cf-ca.sh",
+        "  chmod +x /usr/local/bin/trust-cf-ca.sh",
+        "fi",
+        "if [ ! -f /etc/profile.d/cf-ca.sh ]; then",
+        "  printf 'export NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt\\nexport SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\\n' > /etc/profile.d/cf-ca.sh",
+        "fi",
+        "if [ -s /etc/cloudflare/certs/cloudflare-containers-ca.crt ]; then",
+        "  mkdir -p /usr/local/share/ca-certificates",
+        "  cp /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-container.crt",
+        "  update-ca-certificates >/dev/null 2>&1 || true",
+        "fi",
+      ].join("\n");
+      const proc = await container.exec(["sh", "-c", caScript]);
       await proc.output();
     } catch (err) {
       console.warn(`[cf-dev-sandbox] trust-cf-ca failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -461,6 +473,24 @@ export class DevSandbox extends DurableObject<Env> {
         '  printf \'%s\\n\' "$ext_ver" > "$ext_dir/.af-version"',
         "  ext_changed=1",
         "fi",
+        "ca_changed=0",
+        "if [ ! -f /usr/local/bin/trust-cf-ca.sh ]; then",
+        "  mkdir -p /usr/local/bin /usr/local/share/ca-certificates",
+        "  printf '#!/bin/sh\\nif [ -s /etc/cloudflare/certs/cloudflare-containers-ca.crt ]; then\\n  mkdir -p /usr/local/share/ca-certificates\\n  cp /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-container.crt\\n  update-ca-certificates >/dev/null 2>&1 || true\\nfi\\n' > /usr/local/bin/trust-cf-ca.sh",
+        "  chmod +x /usr/local/bin/trust-cf-ca.sh",
+        "fi",
+        "if [ ! -f /etc/profile.d/cf-ca.sh ]; then",
+        "  printf 'export NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt\\nexport SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\\n' > /etc/profile.d/cf-ca.sh",
+        "fi",
+        "if [ -s /etc/cloudflare/certs/cloudflare-containers-ca.crt ]; then",
+        "  mkdir -p /usr/local/share/ca-certificates",
+        '  ca_line="$(sed -n \'2p\' /etc/cloudflare/certs/cloudflare-containers-ca.crt || true)"',
+        '  if [ ! -f /usr/local/share/ca-certificates/cloudflare-container.crt ] || ! cmp -s /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-container.crt || ( [ -n "$ca_line" ] && ! grep -Fq "$ca_line" /etc/ssl/certs/ca-certificates.crt 2>/dev/null ); then',
+        "    cp /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-container.crt",
+        "    update-ca-certificates >/dev/null 2>&1 || true",
+        "    ca_changed=1",
+        "  fi",
+        "fi",
         `export AF_SANDBOX_RELAY_URL="http://${SANDBOX_CTL_INTERNAL_HOST}"`,
         `export AF_CODE_USER_DATA_DIR="${CODE_USER_DATA_DIR}"`,
         `export AI_PROXY_HOSTNAME="${this.aiProxyHostname}"`,
@@ -471,7 +501,7 @@ export class DevSandbox extends DurableObject<Env> {
         `mkdir -p "${CODE_USER_DATA_DIR}/User/globalStorage"`,
         `state_db="${CODE_USER_DATA_DIR}/User/globalStorage/state.vscdb"`,
         `state_needs_fix="$(python3 -c 'import json, os, sqlite3, sys; p = sys.argv[1];\nif not os.path.exists(p): print("1"); raise SystemExit(0)\ntry:\n  con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)\n  row = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("builtinChatExtensionEnablementMigration",)).fetchone()\n  mig = row[0].decode() if isinstance(row[0], bytes) else str(row[0]) if row else ""\n  drow = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("extensionsIdentifiers/disabled",)).fetchone()\n  con.close()\n  if mig != "true": print("1"); raise SystemExit(0)\n  if drow:\n    raw = drow[0].decode() if isinstance(drow[0], bytes) else str(drow[0])\n    arr = json.loads(raw)\n    if isinstance(arr, list) and any(isinstance(x, dict) and str(x.get("id", "")).lower() == "github.copilot-chat" for x in arr): print("1"); raise SystemExit(0)\n  print("0")\nexcept Exception:\n  print("1")' "$state_db")"`,
-        'if check_port && ( [ "$ext_changed" = "1" ] || [ "$settings_changed" = "1" ] || [ "$state_needs_fix" = "1" ] || ! code_has_flag "--disable-workspace-trust" ); then',
+        'if check_port && ( [ "$ext_changed" = "1" ] || [ "$settings_changed" = "1" ] || [ "$state_needs_fix" = "1" ] || [ "$ca_changed" = "1" ] || ! code_has_flag "--disable-workspace-trust" ); then',
         "  kill_prefix '/opt/code-server/'",
         "  for i in $(seq 1 20); do",
         "    if ! check_port; then break; fi",
