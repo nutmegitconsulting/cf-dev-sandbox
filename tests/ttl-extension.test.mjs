@@ -18,6 +18,7 @@ describe("af-sandbox-ttl extension parity", () => {
     expect(parsed.browser).toBeUndefined();
     expect(parsed.extensionKind).toEqual(["workspace"]);
     expect(parsed.version).toBe(TTL_EXT_VERSION);
+    expect(diskJs).not.toContain("onDidWriteTerminalData");
     expect(Buffer.from(TTL_EXT_PACKAGE_JSON_B64, "base64").toString("utf8")).toBe(diskPkg);
     expect(Buffer.from(TTL_EXT_JS_B64, "base64").toString("utf8")).toBe(diskJs);
   });

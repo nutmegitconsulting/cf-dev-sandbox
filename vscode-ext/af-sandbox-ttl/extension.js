@@ -46,10 +46,8 @@ function activate(context) {
   let sending = false;
 
   const statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-  statusItem.command = "afSandboxTtl.openMenu";
   statusItem.text = "$(clock) Sandbox";
   statusItem.tooltip = "Sandbox TTL & Keep-Awake Controls";
-  statusItem.show();
   context.subscriptions.push(statusItem);
 
   function markActive() {
@@ -132,12 +130,16 @@ function activate(context) {
     }),
   );
 
-  if (typeof vscode.window.onDidWriteTerminalData === "function") {
-    context.subscriptions.push(
-      vscode.window.onDidWriteTerminalData(() => {
-        markActive();
-      }),
-    );
+  if (typeof vscode.window.onDidStartTerminalShellExecution === "function") {
+    try {
+      context.subscriptions.push(
+        vscode.window.onDidStartTerminalShellExecution(() => {
+          markActive();
+        }),
+      );
+    } catch {
+      // Optional terminal shell-integration event; ignore if unavailable.
+    }
   }
 
   const hermesUrl =
@@ -205,6 +207,8 @@ function activate(context) {
     }
   });
   context.subscriptions.push(menuCmd);
+  statusItem.command = "afSandboxTtl.openMenu";
+  statusItem.show();
 
   const activityTimer = setInterval(() => {
     void flushActivity();
