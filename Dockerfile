@@ -44,17 +44,27 @@ RUN mkdir -p /workspace /etc/docker /usr/local/share/ca-certificates \
     && printf '#!/bin/sh\nif [ -f /etc/cloudflare/certs/cloudflare-containers-ca.crt ]; then\n  cp /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-container.crt\n  update-ca-certificates >/dev/null 2>&1 || true\nfi\n' > /usr/local/bin/trust-cf-ca.sh \
     && chmod +x /usr/local/bin/ensure-dockerd /usr/local/bin/docker /usr/local/bin/trust-cf-ca.sh \
     && printf 'export NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt\nexport SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n' > /etc/profile.d/cf-ca.sh
-# Browser-based VS Code (openvscode-server), lazy-started on port 3000 only when opened via code subdomain.
-ARG OPENVSCODE_SERVER_VERSION=openvscode-server-v1.109.5
+# Browser-based VS Code (coder/code-server), lazy-started on port 3000 only when opened via code subdomain.
+# Bundles GitHub.copilot-chat (native Chat + Custom Endpoints via chatLanguageModels.json + optional Copilot sign-in).
+ARG CODE_SERVER_VERSION=4.151.0
+ARG ANTIGRAVITY_EXT_ID=Google.google-antigravity
 ENV AF_SANDBOX_RELAY_URL=http://sandbox-ctl.internal \
+    AF_CODE_USER_DATA_DIR=/root/.local/share/code-server \
     NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-RUN mkdir -p /opt/openvscode-server /root/.openvscode-server/data/Machine \
-    && curl -fsSL "https://github.com/gitpod-io/openvscode-server/releases/download/${OPENVSCODE_SERVER_VERSION}/${OPENVSCODE_SERVER_VERSION}-linux-x64.tar.gz" \
-       | tar -xz -C /opt/openvscode-server --strip-components=1 \
-    && test -x /opt/openvscode-server/bin/openvscode-server \
-    && printf '{\n  "workbench.colorTheme": "Default Dark Modern",\n  "security.workspace.trust.enabled": false,\n  "search.exclude": {\n    "**/.secrets/**": true,\n    "**/node_modules/**": true\n  },\n  "files.watcherExclude": {\n    "**/.secrets/**": true,\n    "**/node_modules/**": true\n  }\n}\n' > /root/.openvscode-server/data/Machine/settings.json \
+RUN mkdir -p /opt/code-server /root/.local/share/code-server/User /root/.local/share/code-server/Machine /root/.local/share/code-server/extensions \
+    && curl -fsSL "https://github.com/coder/code-server/releases/download/v${CODE_SERVER_VERSION}/code-server-${CODE_SERVER_VERSION}-linux-amd64.tar.gz" \
+       | tar -xz -C /opt/code-server --strip-components=1 \
+    && test -x /opt/code-server/bin/code-server \
+    && test -f /opt/code-server/lib/vscode/extensions/copilot/package.json \
+    && printf '%s\n' "${CODE_SERVER_VERSION}" > /opt/code-server/.af-version \
+    && printf '{\n  "workbench.colorTheme": "Default Dark Modern",\n  "security.workspace.trust.enabled": false,\n  "search.exclude": {\n    "**/.secrets/**": true,\n    "**/node_modules/**": true\n  },\n  "files.watcherExclude": {\n    "**/.secrets/**": true,\n    "**/node_modules/**": true\n  }\n}\n' > /root/.local/share/code-server/User/settings.json \
+    && cp /root/.local/share/code-server/User/settings.json /root/.local/share/code-server/Machine/settings.json \
+    && /opt/code-server/bin/code-server \
+         --user-data-dir /root/.local/share/code-server \
+         --extensions-dir /root/.local/share/code-server/extensions \
+         --install-extension "${ANTIGRAVITY_EXT_ID}" \
     && printf 'export OPENAI_BASE_URL="https://${AI_PROXY_HOSTNAME:-cf-aig-proxy.dev}/v1"\nexport OPENAI_API_KEY=sandbox-proxy\n' > /etc/profile.d/ai-proxy.sh
-COPY vscode-ext/af-sandbox-ttl /opt/openvscode-server/extensions/af-sandbox-ttl
+COPY vscode-ext/af-sandbox-ttl /opt/code-server/lib/vscode/extensions/af-sandbox-ttl
 WORKDIR /root
 CMD ["sleep", "infinity"]

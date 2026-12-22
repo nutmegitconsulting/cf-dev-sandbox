@@ -327,7 +327,7 @@ describe("sandbox-ctl.internal outbound intercept & SandboxControlGateway", () =
   });
 });
 
-describe("openvscode-server lazy-start, root proxy, and parked gate", () => {
+describe("code-server lazy-start, root proxy, and parked gate", () => {
   it("blocks parked sandboxes even on document loads (mayStart=1)", async () => {
     const fake = fakeSandbox({ running: false, initialStorage: { parked: true } });
     const res = await fake.sandbox.fetch(
@@ -352,7 +352,7 @@ describe("openvscode-server lazy-start, root proxy, and parked gate", () => {
     expect(fake.container.start).not.toHaveBeenCalled();
   });
 
-  it("wakes asleep sandbox on document load (mayStart=1), runs fallback-capable start script, and proxies to port 3000", async () => {
+  it("wakes asleep sandbox on document load (mayStart=1), runs code-server start script with upgrade & model sync, and proxies to port 3000", async () => {
     const fake = fakeSandbox({ running: false });
     const res = await fake.sandbox.fetch(
       new Request("https://sandbox/?folder=/workspace", {
@@ -366,14 +366,17 @@ describe("openvscode-server lazy-start, root proxy, and parked gate", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("vscode-ok");
     expect(fake.container.start).toHaveBeenCalledTimes(1);
-    const codeStartScript = fake.execCalls.find((argv) => (argv[2] ?? "").includes("openvscode-server"))?.[2] ?? "";
-    expect(codeStartScript).toContain("/opt/openvscode-server/bin/openvscode-server");
-    expect(codeStartScript).toContain("--port 3000 --without-connection-token --disable-workspace-trust --default-folder /workspace");
+    const codeStartScript = fake.execCalls.find((argv) => (argv[2] ?? "").includes("/opt/code-server/bin/code-server"))?.[2] ?? "";
+    expect(codeStartScript).toContain("rm -rf /opt/openvscode-server /root/.openvscode-server");
+    expect(codeStartScript).toContain("/opt/code-server/bin/code-server --bind-addr 0.0.0.0:3000 --auth none --disable-telemetry --disable-update-check --disable-workspace-trust");
+    expect(codeStartScript).toContain("Google.google-antigravity");
     expect(codeStartScript).toContain("AI_PROXY_HOSTNAME");
+    expect(codeStartScript).toContain("AF_CODE_USER_DATA_DIR");
     expect(codeStartScript).toContain("NODE_EXTRA_CA_CERTS");
     expect(codeStartScript).toContain("Default Dark Modern");
     expect(codeStartScript).toContain("security.workspace.trust.enabled");
-    expect(codeStartScript).toContain("/opt/openvscode-server/extensions/af-sandbox-ttl");
+    expect(codeStartScript).toContain("/opt/code-server/lib/vscode/extensions/af-sandbox-ttl");
+    expect(codeStartScript).toContain("syncAiModels()");
     expect(codeStartScript).toContain(`ext_ver="${TTL_EXT_VERSION}"`);
     expect(codeStartScript).toContain(TTL_EXT_PACKAGE_JSON_B64);
     expect(fake.container.getTcpPort).toHaveBeenCalledWith(3000);
@@ -382,7 +385,7 @@ describe("openvscode-server lazy-start, root proxy, and parked gate", () => {
     const proxiedReq = (fake.portFetch.mock.calls[0] as unknown[] | undefined)?.[0] as Request | undefined;
     expect(proxiedReq?.url).toBe("http://sandbox/?folder=/workspace");
 
-    // Subsequent proxy requests fast-path without re-running the openvscode-server startup script.
+    // Subsequent proxy requests fast-path without re-running the code-server startup script.
     const execCountAfterFirst = fake.execCalls.length;
     const res2 = await fake.sandbox.fetch(
       new Request("https://sandbox/static/app.js", {
@@ -393,13 +396,11 @@ describe("openvscode-server lazy-start, root proxy, and parked gate", () => {
     expect(fake.execCalls.length).toBe(execCountAfterFirst);
   });
 
-  it("rewrites enableWorkspaceTrust:true to false in openvscode-server HTML responses", async () => {
+  it("passes HTML responses through directly without legacy openvscode-server rewriting", async () => {
     const fake = fakeSandbox({ running: true, initialStorage: { codeRunning: true } });
+    const rawHtml = `<meta id="vscode-workbench-web-configuration" data-settings="{&quot;enableWorkspaceTrust&quot;:true}">`;
     fake.portFetch.mockResolvedValueOnce(
-      new Response(
-        `<meta id="vscode-workbench-web-configuration" data-settings="{&quot;enableWorkspaceTrust&quot;:true}">`,
-        { status: 200, headers: { "content-type": "text/html; charset=utf-8" } },
-      ),
+      new Response(rawHtml, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } }),
     );
     const res = await fake.sandbox.fetch(
       new Request("https://code-dev.hermes-test.app/?folder=/workspace", {
@@ -407,7 +408,7 @@ describe("openvscode-server lazy-start, root proxy, and parked gate", () => {
       }),
     );
     expect(res.status).toBe(200);
-    expect(await res.text()).toContain("&quot;enableWorkspaceTrust&quot;:false");
+    expect(await res.text()).toBe(rawHtml);
   });
 
   it("rewrites https://code-dev.hermes-test.app/... to http:// before getTcpPort(3000).fetch()", async () => {

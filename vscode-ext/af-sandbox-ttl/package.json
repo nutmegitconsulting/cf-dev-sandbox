@@ -1,9 +1,9 @@
 {
   "name": "af-sandbox-ttl",
   "displayName": "Agent Flare Sandbox TTL",
-  "description": "Tracks real editor/terminal activity and manages sandbox keep-awake leases.",
+  "description": "Tracks real editor/terminal/AI activity, manages sandbox keep-awake leases, and syncs AI models.",
   "publisher": "agent-flare",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -16,6 +16,10 @@
       {
         "command": "afSandboxTtl.openMenu",
         "title": "Agent Flare: Sandbox Controls"
+      },
+      {
+        "command": "afSandboxTtl.refreshModels",
+        "title": "Agent Flare: Refresh AI Models"
       }
     ]
   }
