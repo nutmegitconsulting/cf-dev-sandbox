@@ -393,6 +393,23 @@ describe("openvscode-server lazy-start, root proxy, and parked gate", () => {
     expect(fake.execCalls.length).toBe(execCountAfterFirst);
   });
 
+  it("rewrites enableWorkspaceTrust:true to false in openvscode-server HTML responses", async () => {
+    const fake = fakeSandbox({ running: true, initialStorage: { codeRunning: true } });
+    fake.portFetch.mockResolvedValueOnce(
+      new Response(
+        `<meta id="vscode-workbench-web-configuration" data-settings="{&quot;enableWorkspaceTrust&quot;:true}">`,
+        { status: 200, headers: { "content-type": "text/html; charset=utf-8" } },
+      ),
+    );
+    const res = await fake.sandbox.fetch(
+      new Request("https://code-dev.hermes-test.app/?folder=/workspace", {
+        headers: { "X-Sandbox-Surface": "code", "X-Sandbox-May-Start": "1" },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("&quot;enableWorkspaceTrust&quot;:false");
+  });
+
   it("rewrites https://code-dev.hermes-test.app/... to http:// before getTcpPort(3000).fetch()", async () => {
     const fake = fakeSandbox({
       running: true,
