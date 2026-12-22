@@ -27,7 +27,7 @@ describe("renderWranglerConfig", () => {
 
       expect(parsed.vpc_services).toBeUndefined();
       expect(parsed.services).toBeUndefined();
-      expect(parsed.vars.CODE_IDLE_MINUTES).toBe("20");
+      expect(parsed.vars.CODE_IDLE_MINUTES).toBe("60");
       expect(parsed.vars.AI_PROXY_HOSTNAME).toBe("cf-aig-proxy.dev");
       expect(rendered).not.toContain("LOCAL_INFERENCE_VPC_SLOT");
       expect(rendered).not.toContain("AI_PROXY_SERVICE_SLOT");

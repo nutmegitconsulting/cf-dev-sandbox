@@ -491,15 +491,15 @@ describe("code control endpoints and alarm TTL", () => {
     expect(fake.storageMap.get("codeRunning")).toBe(true);
   });
 
-  it("alarm respects active leaseUntil and stops+parks after 20m VS Code idle", async () => {
+  it("alarm respects active leaseUntil and stops+parks after 60m VS Code idle", async () => {
     const now = Date.now();
     const fake = fakeSandbox({
       running: true,
       initialStorage: {
         codeRunning: true,
-        lastActivity: now - 30 * 60_000,
-        lastCodeActivity: now - 30 * 60_000,
-        savedAt: now - 35 * 60_000,
+        lastActivity: now - 70 * 60_000,
+        lastCodeActivity: now - 70 * 60_000,
+        savedAt: now - 75 * 60_000,
         leaseUntil: now + 60 * 60_000,
       },
     });
@@ -507,7 +507,7 @@ describe("code control endpoints and alarm TTL", () => {
     await fake.sandbox.alarm();
     expect(fake.container.destroy).not.toHaveBeenCalled();
 
-    // Now expire the lease: 30m > 20m CODE_IDLE_LIMIT_MS, so it saves, destroys, and parks.
+    // Now expire the lease: 70m > 60m CODE_IDLE_LIMIT_MS, so it saves, destroys, and parks.
     fake.storageMap.set("leaseUntil", now - 1000);
     await fake.sandbox.alarm();
     const dockerStopIdx = fake.events.findIndex((e) => e.includes("docker stop"));
