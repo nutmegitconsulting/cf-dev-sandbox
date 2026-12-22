@@ -79,8 +79,11 @@ const LOCAL_INFERENCE_INTERNAL_HOST = "local-inference.internal";
 const DEFAULT_AI_PROXY_HOSTNAME = "cf-aig-proxy.dev";
 const SANDBOX_CTL_INTERNAL_HOST = "sandbox-ctl.internal";
 const CODE_PORT = 3000;
-const OPENVSCODE_SERVER_VERSION = "openvscode-server-v1.109.5";
-const OPENVSCODE_TARBALL_URL = `https://github.com/gitpod-io/openvscode-server/releases/download/${OPENVSCODE_SERVER_VERSION}/${OPENVSCODE_SERVER_VERSION}-linux-x64.tar.gz`;
+const CODE_SERVER_VERSION = "4.151.0";
+const CODE_SERVER_TARBALL_URL = `https://github.com/coder/code-server/releases/download/v${CODE_SERVER_VERSION}/code-server-${CODE_SERVER_VERSION}-linux-amd64.tar.gz`;
+const CODE_USER_DATA_DIR = "/root/.local/share/code-server";
+const CODE_EXTENSIONS_DIR = "/root/.local/share/code-server/extensions";
+const ANTIGRAVITY_EXT_ID = "Google.google-antigravity";
 
 export interface AiProxyGatewayProps {
   sub: string;
@@ -163,7 +166,7 @@ interface State {
   lastTapAt?: number;
   /** True after an idle or user stop: background/WS requests cannot auto-wake. */
   parked?: boolean;
-  /** True once openvscode-server has been started in the current container instance. */
+  /** True once code-server has been started in the current container instance. */
   codeRunning?: boolean;
   /** Sandbox key (from X-Sandbox-Key) used as X-AF-User for ai.internal. */
   sandboxKey?: string;
@@ -201,7 +204,7 @@ export class DevSandbox extends DurableObject<Env> {
   /** Open interactive shells. They live in memory only: a Durable Object restart closes them. */
   private ptys = new Set<PtySession>();
   private ptyActivityWritten = 0;
-  /** True once ensureCodeServer() has verified openvscode-server & af-sandbox-ttl in this DO instance. */
+  /** True once ensureCodeServer() has verified code-server & af-sandbox-ttl in this DO instance. */
   private codeEnsured = false;
 
   /** A command is in flight, or someone is typing in or reading from a shell. */
@@ -409,9 +412,9 @@ export class DevSandbox extends DurableObject<Env> {
   }
 
   /**
-   * Lazy-starts openvscode-server on port 3000, serialized via exclusive().
-   * Includes a one-time zero-data-loss fallback installer for older snapshots that predate
-   * /opt/openvscode-server in the container image.
+   * Lazy-starts coder/code-server on port 3000, serialized via exclusive().
+   * Includes a one-time zero-data-loss in-place upgrade for older snapshots that
+   * predate /opt/code-server (removing legacy openvscode-server files without touching /workspace).
    */
   private async ensureCodeServer(): Promise<Container> {
     await this.exclusive(async () => {
@@ -422,20 +425,28 @@ export class DevSandbox extends DurableObject<Env> {
 
       const script = [
         "set -euo pipefail",
-        "if [ ! -x /opt/openvscode-server/bin/openvscode-server ]; then",
-        "  mkdir -p /opt/openvscode-server /root/.openvscode-server/data/Machine",
-        `  curl -fsSL "${OPENVSCODE_TARBALL_URL}" | tar -xz -C /opt/openvscode-server --strip-components=1`,
-        "  test -x /opt/openvscode-server/bin/openvscode-server",
-        "  if [ ! -f /root/.openvscode-server/data/Machine/settings.json ]; then",
-        `    printf '{\\n  "workbench.colorTheme": "Default Dark Modern",\\n  "security.workspace.trust.enabled": false,\\n  "search.exclude": { "**/.secrets/**": true, "**/node_modules/**": true },\\n  "files.watcherExclude": { "**/.secrets/**": true, "**/node_modules/**": true }\\n}\\n' > /root/.openvscode-server/data/Machine/settings.json`,
-        "  fi",
+        "if [ -d /opt/openvscode-server ] || [ -d /root/.openvscode-server ]; then",
+        "  pkill -f openvscode-server 2>/dev/null || true",
+        "  rm -rf /opt/openvscode-server /root/.openvscode-server",
+        "fi",
+        `cs_ver="${CODE_SERVER_VERSION}"`,
+        `installed_ver="$(cat /opt/code-server/.af-version 2>/dev/null || true)"`,
+        'if [ ! -x /opt/code-server/bin/code-server ] || [ "$installed_ver" != "$cs_ver" ]; then',
+        "  rm -rf /opt/code-server",
+        `  mkdir -p /opt/code-server "${CODE_USER_DATA_DIR}/User" "${CODE_USER_DATA_DIR}/Machine" "${CODE_EXTENSIONS_DIR}"`,
+        `  curl -fsSL "${CODE_SERVER_TARBALL_URL}" | tar -xz -C /opt/code-server --strip-components=1`,
+        "  test -x /opt/code-server/bin/code-server",
+        '  printf \'%s\\n\' "$cs_ver" > /opt/code-server/.af-version',
         "  if [ ! -f /etc/profile.d/ai-proxy.sh ]; then",
         `    printf 'export OPENAI_BASE_URL=https://${this.aiProxyHostname}/v1\\nexport OPENAI_API_KEY=sandbox-proxy\\n' > /etc/profile.d/ai-proxy.sh`,
         "  fi",
         "fi",
-        "mkdir -p /root/.openvscode-server/data/Machine",
-        `node -e 'const fs=require("fs"),p="/root/.openvscode-server/data/Machine/settings.json";let s={};try{s=JSON.parse(fs.readFileSync(p,"utf8"))}catch{}let changed=false;if(s["workbench.colorTheme"]===undefined){s["workbench.colorTheme"]="Default Dark Modern";changed=true}if(s["security.workspace.trust.enabled"]===undefined){s["security.workspace.trust.enabled"]=false;changed=true}if(changed){fs.writeFileSync(p,JSON.stringify(s,null,2)+"\\n")}'`,
-        'ext_dir="/opt/openvscode-server/extensions/af-sandbox-ttl"',
+        `mkdir -p "${CODE_USER_DATA_DIR}/User" "${CODE_USER_DATA_DIR}/Machine" "${CODE_EXTENSIONS_DIR}"`,
+        `node -e 'const fs=require("fs");const defs={"workbench.colorTheme":"Default Dark Modern","security.workspace.trust.enabled":false,"search.exclude":{"**/.secrets/**":true,"**/node_modules/**":true},"files.watcherExclude":{"**/.secrets/**":true,"**/node_modules/**":true}};for(const p of ["${CODE_USER_DATA_DIR}/User/settings.json","${CODE_USER_DATA_DIR}/Machine/settings.json"]){let s={};try{s=JSON.parse(fs.readFileSync(p,"utf8"))}catch{}let changed=false;for(const [k,v] of Object.entries(defs)){if(s[k]===undefined){s[k]=v;changed=true}}if(changed){fs.writeFileSync(p,JSON.stringify(s,null,2)+"\\n")}}'`,
+        `if ! ls -d "${CODE_EXTENSIONS_DIR}"/google.google-antigravity-* >/dev/null 2>&1; then`,
+        `  /opt/code-server/bin/code-server --user-data-dir "${CODE_USER_DATA_DIR}" --extensions-dir "${CODE_EXTENSIONS_DIR}" --install-extension "${ANTIGRAVITY_EXT_ID}" || true`,
+        "fi",
+        'ext_dir="/opt/code-server/lib/vscode/extensions/af-sandbox-ttl"',
         `ext_ver="${TTL_EXT_VERSION}"`,
         "ext_changed=0",
         'if [ "$(cat "$ext_dir/.af-version" 2>/dev/null || true)" != "$ext_ver" ] || [ ! -f "$ext_dir/extension.js" ] || [ ! -f "$ext_dir/package.json" ]; then',
@@ -445,25 +456,28 @@ export class DevSandbox extends DurableObject<Env> {
         '  printf \'%s\\n\' "$ext_ver" > "$ext_dir/.af-version"',
         "  ext_changed=1",
         "fi",
+        `export AF_SANDBOX_RELAY_URL="http://${SANDBOX_CTL_INTERNAL_HOST}"`,
+        `export AF_CODE_USER_DATA_DIR="${CODE_USER_DATA_DIR}"`,
+        `export AI_PROXY_HOSTNAME="${this.aiProxyHostname}"`,
+        `export NODE_EXTRA_CA_CERTS="/etc/cloudflare/certs/cloudflare-containers-ca.crt"`,
+        `export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"`,
+        `node -e 'require("/opt/code-server/lib/vscode/extensions/af-sandbox-ttl/extension.js").syncAiModels().catch(()=>{})' || true`,
         `check_port() { node -e "require('net').connect(${CODE_PORT},'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))" 2>/dev/null; }`,
-        'if check_port && ( [ "$ext_changed" = "1" ] || ! pgrep -fa openvscode-server 2>/dev/null | grep -q -- --disable-workspace-trust ); then',
-        "  pkill -f '/opt/openvscode-server/out/server-main.js' 2>/dev/null || pkill -f 'openvscode-server' 2>/dev/null || true",
+        'if check_port && ( [ "$ext_changed" = "1" ] || ! pgrep -fa code-server 2>/dev/null | grep -q "/opt/code-server" || ! pgrep -fa code-server 2>/dev/null | grep -q -- --disable-workspace-trust ); then',
+        "  pkill -f '/opt/code-server' 2>/dev/null || pkill -f 'code-server' 2>/dev/null || true",
         "  for i in $(seq 1 20); do",
         "    if ! check_port; then break; fi",
         "    sleep 0.25",
         "  done",
         "fi",
         "if ! check_port; then",
-        `  export AF_SANDBOX_RELAY_URL="http://${SANDBOX_CTL_INTERNAL_HOST}"`,
-        `  export AI_PROXY_HOSTNAME="${this.aiProxyHostname}"`,
-        `  export NODE_EXTRA_CA_CERTS="/etc/cloudflare/certs/cloudflare-containers-ca.crt"`,
-        `  export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"`,
-        `  nohup /opt/openvscode-server/bin/openvscode-server --host 0.0.0.0 --port ${CODE_PORT} --without-connection-token --disable-workspace-trust --default-folder /workspace >/tmp/openvscode-server.log 2>&1 &`,
-        "  for i in $(seq 1 60); do",
+        `  nohup /opt/code-server/bin/code-server --bind-addr 0.0.0.0:${CODE_PORT} --auth none --disable-telemetry --disable-update-check --disable-workspace-trust --user-data-dir "${CODE_USER_DATA_DIR}" --extensions-dir "${CODE_EXTENSIONS_DIR}" /workspace >/tmp/code-server.log 2>&1 &`,
+        "  for i in $(seq 1 120); do",
         "    if check_port; then exit 0; fi",
         "    sleep 0.25",
         "  done",
-        "  echo 'openvscode-server failed to listen on port 3000' >&2",
+        "  echo 'code-server failed to listen on port 3000' >&2",
+        "  tail -n 40 /tmp/code-server.log >&2 || true",
         "  exit 1",
         "fi",
       ].join("\n");
@@ -472,7 +486,7 @@ export class DevSandbox extends DurableObject<Env> {
       const output = await proc.output();
       if (output.exitCode !== 0) {
         const errText = new TextDecoder().decode(output.stderr).trim();
-        throw new Error(`failed to start openvscode-server: ${errText || `exit ${output.exitCode}`}`);
+        throw new Error(`failed to start code-server: ${errText || `exit ${output.exitCode}`}`);
       }
 
       const now = Date.now();
@@ -659,16 +673,7 @@ export class DevSandbox extends DurableObject<Env> {
       upstreamUrl.protocol = "http:";
     }
     try {
-      const res = await container.getTcpPort(CODE_PORT).fetch(new Request(upstreamUrl.toString(), request));
-      const ct = res.headers.get("content-type") ?? "";
-      if (ct.includes("text/html")) {
-        const html = await res.text();
-        const patched = html.replace("&quot;enableWorkspaceTrust&quot;:true", "&quot;enableWorkspaceTrust&quot;:false");
-        const headers = new Headers(res.headers);
-        headers.delete("content-length");
-        return new Response(patched, { status: res.status, statusText: res.statusText, headers });
-      }
-      return res;
+      return await container.getTcpPort(CODE_PORT).fetch(new Request(upstreamUrl.toString(), request));
     } catch (err) {
       this.codeEnsured = false;
       throw err;
