@@ -372,6 +372,7 @@ describe("openvscode-server lazy-start, root proxy, and parked gate", () => {
     expect(codeStartScript).toContain("AI_PROXY_HOSTNAME");
     expect(codeStartScript).toContain("NODE_EXTRA_CA_CERTS");
     expect(codeStartScript).toContain("Default Dark Modern");
+    expect(codeStartScript).toContain("security.workspace.trust.enabled");
     expect(codeStartScript).toContain("/opt/openvscode-server/extensions/af-sandbox-ttl");
     expect(codeStartScript).toContain(`ext_ver="${TTL_EXT_VERSION}"`);
     expect(codeStartScript).toContain(TTL_EXT_PACKAGE_JSON_B64);
