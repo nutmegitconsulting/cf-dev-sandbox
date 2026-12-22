@@ -381,6 +381,9 @@ describe("code-server lazy-start, root proxy, and parked gate", () => {
     expect(codeStartScript).toContain("chat.byokUtilityModelDefault");
     expect(codeStartScript).toContain("mainAgent");
     expect(codeStartScript).toContain('"$settings_changed" = "1"');
+    expect(codeStartScript).toContain("builtinChatExtensionEnablementMigration");
+    expect(codeStartScript).toContain("extensionsIdentifiers/disabled");
+    expect(codeStartScript).toContain('"$state_needs_fix" = "1"');
     expect(codeStartScript).toContain("/opt/code-server/lib/vscode/extensions/af-sandbox-ttl");
     expect(codeStartScript).toContain("syncAiModels()");
     expect(codeStartScript).toContain(`ext_ver="${TTL_EXT_VERSION}"`);
