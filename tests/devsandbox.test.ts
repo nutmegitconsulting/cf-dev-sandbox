@@ -338,8 +338,20 @@ describe("code-server lazy-start, root proxy, and parked gate", () => {
       }),
     );
     expect(res.status).toBe(503);
-    expect(await res.json()).toEqual({ state: "parked" });
+    expect(await res.json()).toEqual({ state: "parked", reason: "idle" });
     expect(fake.container.start).not.toHaveBeenCalled();
+
+    const userStopped = fakeSandbox({
+      running: false,
+      initialStorage: { parked: true, parkedReason: "user-stop" },
+    });
+    const res2 = await userStopped.sandbox.fetch(
+      new Request("https://sandbox/", {
+        headers: { "X-Sandbox-Surface": "code", "X-Sandbox-May-Start": "1" },
+      }),
+    );
+    expect(res2.status).toBe(503);
+    expect(await res2.json()).toEqual({ state: "parked", reason: "user-stop" });
   });
 
   it("blocks asleep sandboxes on background/WS requests (mayStart=0)", async () => {
@@ -536,11 +548,25 @@ describe("code control endpoints and alarm TTL", () => {
     expect(fake.container.snapshotContainer).toHaveBeenCalled();
     expect(fake.container.destroy).toHaveBeenCalledWith("user-stop");
     expect(fake.storageMap.get("parked")).toBe(true);
+    expect(fake.storageMap.get("parkedReason")).toBe("user-stop");
+    const stoppedStatus = (await (await fake.sandbox.fetch(new Request("https://sandbox/status"))).json()) as {
+      parked: boolean;
+      parked_reason: string | null;
+    };
+    expect(stoppedStatus.parked).toBe(true);
+    expect(stoppedStatus.parked_reason).toBe("user-stop");
 
     const wakeRes = await fake.sandbox.fetch(new Request("https://sandbox/code/wake", { method: "POST" }));
     expect(wakeRes.status).toBe(200);
     expect(fake.storageMap.get("parked")).toBeUndefined();
+    expect(fake.storageMap.get("parkedReason")).toBeUndefined();
     expect(fake.storageMap.get("codeRunning")).toBe(true);
+    const wokenStatus = (await (await fake.sandbox.fetch(new Request("https://sandbox/status"))).json()) as {
+      parked: boolean;
+      parked_reason: string | null;
+    };
+    expect(wokenStatus.parked).toBe(false);
+    expect(wokenStatus.parked_reason).toBeNull();
   });
 
   it("alarm respects active leaseUntil, exposes stopping=true during idle save, and parks after 60m VS Code idle", async () => {
@@ -585,6 +611,13 @@ describe("code control endpoints and alarm TTL", () => {
     expect(fake.container.snapshotContainer).toHaveBeenCalled();
     expect(fake.container.destroy).toHaveBeenCalledWith("idle");
     expect(fake.storageMap.get("parked")).toBe(true);
+    expect(fake.storageMap.get("parkedReason")).toBe("idle");
     expect(fake.storageMap.get("codeRunning")).toBe(false);
+    const parkedStatus = (await (await fake.sandbox.fetch(new Request("https://sandbox/status"))).json()) as {
+      parked: boolean;
+      parked_reason: string | null;
+    };
+    expect(parkedStatus.parked).toBe(true);
+    expect(parkedStatus.parked_reason).toBe("idle");
   });
 });

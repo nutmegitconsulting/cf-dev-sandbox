@@ -166,6 +166,8 @@ interface State {
   lastTapAt?: number;
   /** True after an idle or user stop: background/WS requests cannot auto-wake. */
   parked?: boolean;
+  /** Why the sandbox was parked (shown to the browser sleep screen). */
+  parkedReason?: "idle" | "user-stop";
   /** True once code-server has been started in the current container instance. */
   codeRunning?: boolean;
   /** Sandbox key (from X-Sandbox-Key) used as X-AF-User for ai.internal. */
@@ -331,6 +333,7 @@ export class DevSandbox extends DurableObject<Env> {
       "leaseUntil",
       "lastTapAt",
       "parked",
+      "parkedReason",
       "codeRunning",
       "sandboxKey",
     ]);
@@ -419,6 +422,7 @@ export class DevSandbox extends DurableObject<Env> {
       // Real use ends a keep-alive wake and clears parked: the sandbox now follows the idle rules.
       await this.ctx.storage.delete("keepaliveUntil");
       await this.ctx.storage.delete("parked");
+      await this.ctx.storage.delete("parkedReason");
       await this.container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
     });
     await this.alarmBy(Date.now() + CHECK_INTERVAL_MS);
@@ -435,6 +439,7 @@ export class DevSandbox extends DurableObject<Env> {
       await this.boot();
       await this.ctx.storage.delete("keepaliveUntil");
       await this.ctx.storage.delete("parked");
+      await this.ctx.storage.delete("parkedReason");
       await this.container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
 
       const script = [
@@ -653,7 +658,7 @@ export class DevSandbox extends DurableObject<Env> {
           this.closePtys("the sandbox stopped after inactivity");
           await container.destroy("idle");
           this.codeEnsured = false;
-          await this.ctx.storage.put({ parked: true, codeRunning: false });
+          await this.ctx.storage.put({ parked: true, parkedReason: "idle", codeRunning: false });
           await this.ctx.storage.delete("leaseUntil");
           console.log(
             JSON.stringify({
@@ -713,7 +718,13 @@ export class DevSandbox extends DurableObject<Env> {
     const s = await this.state();
     const blocked = wakeBlockReason(running, Boolean(s.parked), request.headers.get("X-Sandbox-May-Start"));
     if (blocked) {
-      return json({ state: blocked }, 503);
+      return json(
+        {
+          state: blocked,
+          ...(blocked === "parked" ? { reason: s.parkedReason ?? "idle" } : {}),
+        },
+        503,
+      );
     }
     const container = running && s.codeRunning && this.codeEnsured ? this.container : await this.ensureCodeServer();
     const upstreamUrl = new URL(request.url);
@@ -803,7 +814,7 @@ export class DevSandbox extends DurableObject<Env> {
           await this.container.destroy("user-stop");
         }
         this.codeEnsured = false;
-        await this.ctx.storage.put({ parked: true, codeRunning: false });
+        await this.ctx.storage.put({ parked: true, parkedReason: "user-stop", codeRunning: false });
         await this.ctx.storage.delete("leaseUntil");
         await this.ctx.storage.delete("keepaliveUntil");
         await this.scheduleKeepalive();
@@ -817,6 +828,7 @@ export class DevSandbox extends DurableObject<Env> {
   private async codeWake(): Promise<Response> {
     const now = Date.now();
     await this.ctx.storage.delete("parked");
+    await this.ctx.storage.delete("parkedReason");
     await this.ensureCodeServer();
     await this.ctx.storage.put({ lastActivity: now, lastCodeActivity: now });
     const s = await this.state();
@@ -995,6 +1007,7 @@ export class DevSandbox extends DurableObject<Env> {
       running,
       code_running: Boolean(running && s.codeRunning),
       parked: Boolean(s.parked),
+      parked_reason: s.parked ? (s.parkedReason ?? "idle") : null,
       lease: this.currentLeaseView(s),
       snapshot: Boolean(s.snapshotId),
       snapshot_anchor: s.snapshotAnchor ?? null,
