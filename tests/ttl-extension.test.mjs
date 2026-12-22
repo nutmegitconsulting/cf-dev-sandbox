@@ -152,4 +152,123 @@ describe("af-sandbox-ttl extension parity", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("formats active, idle, warning, lease, asleep, stopping, and offline status bar states clearly", () => {
+    const extPath = resolve(process.cwd(), "vscode-ext/af-sandbox-ttl/extension.js");
+    const { formatStatusPresentation, formatDurationCompact } = require(extPath);
+    const now = 1_700_000_000_000;
+    const min = 60_000;
+
+    expect(formatDurationCompact(59 * min + 30_000)).toBe("59m");
+    expect(formatDurationCompact(60 * min)).toBe("1h");
+    expect(formatDurationCompact(65 * min)).toBe("1h 5m");
+    expect(formatDurationCompact(30_000)).toBe("<1m");
+
+    expect(formatStatusPresentation(null, {}, now)).toMatchObject({
+      state: "offline",
+      text: "$(error) Sandbox: Offline",
+      backgroundColorId: "statusBarItem.errorBackground",
+    });
+
+    expect(formatStatusPresentation({ running: false, parked: true }, {}, now)).toMatchObject({
+      state: "asleep",
+      text: "$(circle-slash) Sandbox: Asleep",
+      backgroundColorId: "statusBarItem.warningBackground",
+    });
+
+    expect(
+      formatStatusPresentation(
+        { running: true, parked: false, lease: { stopsAt: now - 1000, reason: "idle", warn: true } },
+        {},
+        now,
+      ),
+    ).toMatchObject({
+      state: "stopping",
+      text: "$(debug-pause) Sandbox: Stopping…",
+      backgroundColorId: "statusBarItem.warningBackground",
+    });
+
+    expect(
+      formatStatusPresentation(
+        {
+          running: true,
+          parked: false,
+          last_activity: now - 30_000,
+          lease: { stopsAt: now + 59 * min + 30_000, reason: "idle", warn: false },
+        },
+        {},
+        now,
+      ),
+    ).toMatchObject({
+      state: "active",
+      text: "$(pulse) Sandbox: Active · 59m",
+      colorId: "charts.green",
+    });
+
+    expect(
+      formatStatusPresentation(
+        {
+          running: true,
+          parked: false,
+          last_activity: now - 12 * min,
+          lease: { stopsAt: now + 48 * min, reason: "idle", warn: false },
+        },
+        {},
+        now,
+      ),
+    ).toMatchObject({
+      state: "idle",
+      text: "$(clock) Sandbox: Idle 12m · sleeps in 48m",
+      colorId: "charts.yellow",
+    });
+
+    expect(
+      formatStatusPresentation(
+        {
+          running: true,
+          parked: false,
+          last_activity: now - 52 * min,
+          lease: { stopsAt: now + 8 * min, reason: "idle", warn: true },
+        },
+        {},
+        now,
+      ),
+    ).toMatchObject({
+      state: "idle-warn",
+      text: "$(warning) Sandbox: Idle · sleeps in 8m",
+      backgroundColorId: "statusBarItem.warningBackground",
+    });
+
+    expect(
+      formatStatusPresentation(
+        {
+          running: true,
+          parked: false,
+          lease: { stopsAt: now + 2 * 60 * min, reason: "lease", warn: false },
+        },
+        {},
+        now,
+      ),
+    ).toMatchObject({
+      state: "lease",
+      text: "$(shield) Sandbox: Awake 2h",
+      colorId: "charts.blue",
+    });
+
+    expect(
+      formatStatusPresentation(
+        {
+          running: true,
+          parked: false,
+          lease: { stopsAt: now + 5 * min, reason: "lease", warn: true },
+        },
+        {},
+        now,
+      ),
+    ).toMatchObject({
+      state: "lease-warn",
+      text: "$(warning) Sandbox: Lease · 5m left",
+      backgroundColorId: "statusBarItem.warningBackground",
+    });
+  });
 });

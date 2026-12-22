@@ -489,9 +489,19 @@ describe("code control endpoints and alarm TTL", () => {
     expect(leaseBody.lease.reason).toBe("lease");
 
     const statusRes = await fake.sandbox.fetch(new Request("https://sandbox/status"));
-    const statusBody = (await statusRes.json()) as { code_running: boolean; parked: boolean; lease: { reason: string } };
+    const statusBody = (await statusRes.json()) as {
+      code_running: boolean;
+      parked: boolean;
+      last_code_activity: number | null;
+      busy: boolean;
+      idle_limit_ms: number;
+      lease: { reason: string };
+    };
     expect(statusBody.code_running).toBe(true);
     expect(statusBody.parked).toBe(false);
+    expect(statusBody.last_code_activity).toEqual(expect.any(Number));
+    expect(statusBody.busy).toBe(false);
+    expect(statusBody.idle_limit_ms).toBe(60 * 60_000);
     expect(statusBody.lease.reason).toBe("lease");
 
     const stopRes = await fake.sandbox.fetch(new Request("https://sandbox/code/stop", { method: "POST" }));
