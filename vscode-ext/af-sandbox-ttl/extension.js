@@ -201,6 +201,26 @@ async function syncAiModels(options = {}) {
   };
 }
 
+async function primeLanguageModels(maxAttempts = 10, delayMs = 2_000) {
+  if (!vscode || !vscode.lm || typeof vscode.lm.selectChatModels !== "function") {
+    return 0;
+  }
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const models = await vscode.lm.selectChatModels({ vendor: "customendpoint" });
+      if (Array.isArray(models) && models.length > 0) {
+        return models.length;
+      }
+    } catch {
+      // Copilot extension may still be activating; retry fail-soft.
+    }
+    if (attempt + 1 < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  return 0;
+}
+
 async function apiFetch(apiPath, options = {}) {
   const base = resolveBaseUrl();
   const url = `${base}${apiPath}`;
@@ -306,6 +326,7 @@ function activate(context) {
 
   async function runRefreshModels() {
     const summary = await syncAiModels();
+    await primeLanguageModels(3, 1_000);
     vscode.window.showInformationMessage(formatSyncSummary(summary.results));
   }
 
@@ -463,7 +484,7 @@ function activate(context) {
   });
 
   void refreshStatus();
-  void syncAiModels();
+  void syncAiModels().then(() => primeLanguageModels());
 }
 
 function deactivate() {}
@@ -472,6 +493,7 @@ module.exports = {
   activate,
   deactivate,
   syncAiModels,
+  primeLanguageModels,
   buildManagedGroups,
   MANAGED_GROUP_NAMES,
 };
