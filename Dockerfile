@@ -58,7 +58,7 @@ RUN mkdir -p /opt/code-server /root/.local/share/code-server/User /root/.local/s
     && test -x /opt/code-server/bin/code-server \
     && test -f /opt/code-server/lib/vscode/extensions/copilot/package.json \
     && printf '%s\n' "${CODE_SERVER_VERSION}" > /opt/code-server/.af-version \
-    && printf '{\n  "workbench.colorTheme": "Default Dark Modern",\n  "security.workspace.trust.enabled": false,\n  "search.exclude": {\n    "**/.secrets/**": true,\n    "**/node_modules/**": true\n  },\n  "files.watcherExclude": {\n    "**/.secrets/**": true,\n    "**/node_modules/**": true\n  }\n}\n' > /root/.local/share/code-server/User/settings.json \
+    && printf '{\n  "workbench.colorTheme": "Default Dark Modern",\n  "security.workspace.trust.enabled": false,\n  "chat.editor.preferCopilotHarness": false,\n  "chat.defaultToCopilotHarness": false,\n  "chat.editor.localAgent.enabled": true,\n  "search.exclude": {\n    "**/.secrets/**": true,\n    "**/node_modules/**": true\n  },\n  "files.watcherExclude": {\n    "**/.secrets/**": true,\n    "**/node_modules/**": true\n  }\n}\n' > /root/.local/share/code-server/User/settings.json \
     && cp /root/.local/share/code-server/User/settings.json /root/.local/share/code-server/Machine/settings.json \
     && /opt/code-server/bin/code-server \
          --user-data-dir /root/.local/share/code-server \
