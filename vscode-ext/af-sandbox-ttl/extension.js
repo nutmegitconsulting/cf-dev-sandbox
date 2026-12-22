@@ -201,7 +201,7 @@ async function syncAiModels(options = {}) {
   };
 }
 
-async function primeLanguageModels(maxAttempts = 10, delayMs = 2_000) {
+async function primeLanguageModels(context, maxAttempts = 10, delayMs = 2_000) {
   if (!vscode || !vscode.lm || typeof vscode.lm.selectChatModels !== "function") {
     return 0;
   }
@@ -213,6 +213,20 @@ async function primeLanguageModels(maxAttempts = 10, delayMs = 2_000) {
           : undefined;
       if (copilotExt && !copilotExt.isActive) {
         await copilotExt.activate();
+      } else if (
+        !copilotExt &&
+        context &&
+        context.globalState &&
+        !context.globalState.get("af.copilotEnabledOnce") &&
+        vscode.commands &&
+        typeof vscode.commands.executeCommand === "function"
+      ) {
+        await context.globalState.update("af.copilotEnabledOnce", true);
+        try {
+          await vscode.commands.executeCommand("workbench.extensions.action.enableAll");
+        } catch {
+          // Best-effort fallback when GitHub.copilot-chat is initially disabled.
+        }
       }
       const models = await vscode.lm.selectChatModels({ vendor: "customendpoint" });
       if (Array.isArray(models) && models.length > 0) {
@@ -333,7 +347,7 @@ function activate(context) {
 
   async function runRefreshModels() {
     const summary = await syncAiModels();
-    await primeLanguageModels(3, 1_000);
+    await primeLanguageModels(context, 3, 1_000);
     vscode.window.showInformationMessage(formatSyncSummary(summary.results));
   }
 
@@ -491,7 +505,7 @@ function activate(context) {
   });
 
   void refreshStatus();
-  void syncAiModels().then(() => primeLanguageModels());
+  void syncAiModels().then(() => primeLanguageModels(context));
 }
 
 function deactivate() {}

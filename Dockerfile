@@ -52,7 +52,7 @@ ENV AF_SANDBOX_RELAY_URL=http://sandbox-ctl.internal \
     AF_CODE_USER_DATA_DIR=/root/.local/share/code-server \
     NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-RUN mkdir -p /opt/code-server /root/.local/share/code-server/User /root/.local/share/code-server/Machine /root/.local/share/code-server/extensions \
+RUN mkdir -p /opt/code-server /root/.local/share/code-server/User/globalStorage /root/.local/share/code-server/Machine /root/.local/share/code-server/extensions \
     && curl -fsSL "https://github.com/coder/code-server/releases/download/v${CODE_SERVER_VERSION}/code-server-${CODE_SERVER_VERSION}-linux-amd64.tar.gz" \
        | tar -xz -C /opt/code-server --strip-components=1 \
     && test -x /opt/code-server/bin/code-server \
@@ -60,6 +60,7 @@ RUN mkdir -p /opt/code-server /root/.local/share/code-server/User /root/.local/s
     && printf '%s\n' "${CODE_SERVER_VERSION}" > /opt/code-server/.af-version \
     && printf '{\n  "workbench.colorTheme": "Default Dark Modern",\n  "security.workspace.trust.enabled": false,\n  "chat.editor.preferCopilotHarness": false,\n  "chat.defaultToCopilotHarness": false,\n  "chat.editor.localAgent.enabled": true,\n  "chat.byokUtilityModelDefault": "mainAgent",\n  "search.exclude": {\n    "**/.secrets/**": true,\n    "**/node_modules/**": true\n  },\n  "files.watcherExclude": {\n    "**/.secrets/**": true,\n    "**/node_modules/**": true\n  }\n}\n' > /root/.local/share/code-server/User/settings.json \
     && cp /root/.local/share/code-server/User/settings.json /root/.local/share/code-server/Machine/settings.json \
+    && python3 -c 'import sqlite3; con = sqlite3.connect("/root/.local/share/code-server/User/globalStorage/state.vscdb"); con.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)"); con.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", ("builtinChatExtensionEnablementMigration", "true")); con.commit(); con.close()' \
     && /opt/code-server/bin/code-server \
          --user-data-dir /root/.local/share/code-server \
          --extensions-dir /root/.local/share/code-server/extensions \
