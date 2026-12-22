@@ -206,6 +206,8 @@ export class DevSandbox extends DurableObject<Env> {
   private ptyActivityWritten = 0;
   /** True once ensureCodeServer() has verified code-server & af-sandbox-ttl in this DO instance. */
   private codeEnsured = false;
+  /** True while an idle or user-requested save+destroy sequence is in flight. */
+  private stopping = false;
 
   /** A command is in flight, or someone is typing in or reading from a shell. */
   private inUse(now = Date.now()): boolean {
@@ -629,38 +631,43 @@ export class DevSandbox extends DurableObject<Env> {
       const idleLimit = s.codeRunning ? codeIdleLimitMs(this.env.CODE_IDLE_MINUTES) : IDLE_LIMIT_MS;
       const idle = !this.inUse(now) && now - activityAt > idleLimit;
 
-      if ((idle && changed) || checkpoint) {
-        try {
-          await this.save();
-        } catch (err) {
-          // Keep the instance and try again at the next check.
-          console.error(JSON.stringify({ event: "save.failed", error: String(err) }));
-          await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
-          await this.ctx.storage.setAlarm(now + CHECK_INTERVAL_MS);
+      if (idle) this.stopping = true;
+      try {
+        if ((idle && changed) || checkpoint) {
+          try {
+            await this.save();
+          } catch (err) {
+            // Keep the instance and try again at the next check.
+            console.error(JSON.stringify({ event: "save.failed", error: String(err) }));
+            await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+            await this.ctx.storage.setAlarm(now + CHECK_INTERVAL_MS);
+            return;
+          }
+        }
+        // A command or code activity that arrived during the save keeps the instance running.
+        const latestActivity = await this.ctx.storage.get<number>("lastActivity");
+        const latestCodeActivity = await this.ctx.storage.get<number>("lastCodeActivity");
+        const usedDuringSave =
+          this.inUse() || latestActivity !== s.lastActivity || latestCodeActivity !== s.lastCodeActivity;
+        if (idle && !usedDuringSave) {
+          this.closePtys("the sandbox stopped after inactivity");
+          await container.destroy("idle");
+          this.codeEnsured = false;
+          await this.ctx.storage.put({ parked: true, codeRunning: false });
+          await this.ctx.storage.delete("leaseUntil");
+          console.log(
+            JSON.stringify({
+              event: "idle.stop",
+              codeRunning: Boolean(s.codeRunning),
+              idleMs: now - activityAt,
+              idleLimit,
+            }),
+          );
+          await this.scheduleKeepalive();
           return;
         }
-      }
-      // A command or code activity that arrived during the save keeps the instance running.
-      const latestActivity = await this.ctx.storage.get<number>("lastActivity");
-      const latestCodeActivity = await this.ctx.storage.get<number>("lastCodeActivity");
-      const usedDuringSave =
-        this.inUse() || latestActivity !== s.lastActivity || latestCodeActivity !== s.lastCodeActivity;
-      if (idle && !usedDuringSave) {
-        this.closePtys("the sandbox stopped after inactivity");
-        await container.destroy("idle");
-        this.codeEnsured = false;
-        await this.ctx.storage.put({ parked: true, codeRunning: false });
-        await this.ctx.storage.delete("leaseUntil");
-        console.log(
-          JSON.stringify({
-            event: "idle.stop",
-            codeRunning: Boolean(s.codeRunning),
-            idleMs: now - activityAt,
-            idleLimit,
-          }),
-        );
-        await this.scheduleKeepalive();
-        return;
+      } finally {
+        if (idle) this.stopping = false;
       }
       await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
       await this.ctx.storage.setAlarm(now + CHECK_INTERVAL_MS);
@@ -690,7 +697,7 @@ export class DevSandbox extends DurableObject<Env> {
       if (pathname === "/status" && request.method === "GET") return await this.status();
       if (pathname === "/reset" && request.method === "POST") return await this.reset();
       if (pathname === "/pty" && request.method === "GET") return await this.pty(request);
-      if (pathname === "/code/activity" && request.method === "POST") return await this.codeActivity();
+      if (pathname === "/code/activity" && request.method === "POST") return await this.codeActivity(request);
       if (pathname === "/code/lease" && request.method === "GET") return await this.codeGetLease();
       if (pathname === "/code/lease" && request.method === "POST") return await this.codeSetLease(request);
       if (pathname === "/code/stop" && request.method === "POST") return await this.codeStop();
@@ -721,11 +728,26 @@ export class DevSandbox extends DurableObject<Env> {
     }
   }
 
-  private async codeActivity(): Promise<Response> {
+  private async codeActivity(request: Request): Promise<Response> {
     const now = Date.now();
-    await this.ctx.storage.put({ lastActivity: now, lastCodeActivity: now });
+    let activityAt = now;
+    try {
+      const text = await request.text();
+      if (text.trim()) {
+        const body = JSON.parse(text) as { at?: unknown };
+        if (typeof body?.at === "number" && Number.isFinite(body.at)) {
+          activityAt = Math.min(now, Math.max(now - 120_000, Math.floor(body.at)));
+        }
+      }
+    } catch {
+      // Fail-soft: empty or non-JSON bodies default to current time.
+    }
+    const s = await this.state();
+    const nextActivity = Math.max(s.lastActivity ?? 0, activityAt);
+    const nextCodeActivity = Math.max(s.lastCodeActivity ?? 0, activityAt);
+    await this.ctx.storage.put({ lastActivity: nextActivity, lastCodeActivity: nextCodeActivity });
     await this.alarmBy(now + CHECK_INTERVAL_MS);
-    return json({ ok: true, last_activity: now });
+    return json({ ok: true, last_activity: activityAt });
   }
 
   private currentLeaseView(s: State, now = Date.now()) {
@@ -773,16 +795,21 @@ export class DevSandbox extends DurableObject<Env> {
   private async codeStop(): Promise<Response> {
     if (this.busy > 0) return json({ error: "a command is running" }, 409);
     await this.exclusive(async () => {
-      if (this.container.running) {
-        await this.save();
-        this.closePtys("the sandbox was stopped");
-        await this.container.destroy("user-stop");
+      this.stopping = true;
+      try {
+        if (this.container.running) {
+          await this.save();
+          this.closePtys("the sandbox was stopped");
+          await this.container.destroy("user-stop");
+        }
+        this.codeEnsured = false;
+        await this.ctx.storage.put({ parked: true, codeRunning: false });
+        await this.ctx.storage.delete("leaseUntil");
+        await this.ctx.storage.delete("keepaliveUntil");
+        await this.scheduleKeepalive();
+      } finally {
+        this.stopping = false;
       }
-      this.codeEnsured = false;
-      await this.ctx.storage.put({ parked: true, codeRunning: false });
-      await this.ctx.storage.delete("leaseUntil");
-      await this.ctx.storage.delete("keepaliveUntil");
-      await this.scheduleKeepalive();
     });
     return json({ ok: true, parked: true });
   }
@@ -976,6 +1003,7 @@ export class DevSandbox extends DurableObject<Env> {
       last_activity: s.lastActivity ?? null,
       last_code_activity: s.lastCodeActivity ?? null,
       busy: this.busy > 0,
+      stopping: this.stopping,
       idle_limit_ms: running && s.codeRunning ? codeIdleLimitMs(this.env.CODE_IDLE_MINUTES) : IDLE_LIMIT_MS,
       saved_at: s.savedAt ?? null,
       next_alarm: await this.ctx.storage.getAlarm(),

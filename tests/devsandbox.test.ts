@@ -494,6 +494,7 @@ describe("code control endpoints and alarm TTL", () => {
       parked: boolean;
       last_code_activity: number | null;
       busy: boolean;
+      stopping: boolean;
       idle_limit_ms: number;
       lease: { reason: string };
     };
@@ -501,8 +502,34 @@ describe("code control endpoints and alarm TTL", () => {
     expect(statusBody.parked).toBe(false);
     expect(statusBody.last_code_activity).toEqual(expect.any(Number));
     expect(statusBody.busy).toBe(false);
+    expect(statusBody.stopping).toBe(false);
     expect(statusBody.idle_limit_ms).toBe(60 * 60_000);
     expect(statusBody.lease.reason).toBe("lease");
+
+    // Optional { at } is clamped to [now - 120_000, now] and never shifts backwards.
+    const futureRes = await fake.sandbox.fetch(
+      new Request("https://sandbox/code/activity", {
+        method: "POST",
+        body: JSON.stringify({ at: Date.now() + 60_000 }),
+      }),
+    );
+    expect(futureRes.status).toBe(200);
+    const futureBody = (await futureRes.json()) as { last_activity: number };
+    expect(futureBody.last_activity).toBeLessThanOrEqual(Date.now());
+
+    const ancientFake = fakeSandbox({ running: true, initialStorage: { codeRunning: true } });
+    const clampedAt = Date.now() - 10 * 60_000;
+    const beforeCall = Date.now();
+    const pastRes = await ancientFake.sandbox.fetch(
+      new Request("https://sandbox/code/activity", {
+        method: "POST",
+        body: JSON.stringify({ at: clampedAt }),
+      }),
+    );
+    expect(pastRes.status).toBe(200);
+    const pastBody = (await pastRes.json()) as { last_activity: number };
+    expect(pastBody.last_activity).toBeGreaterThanOrEqual(beforeCall - 120_000);
+    expect(pastBody.last_activity).toBeLessThanOrEqual(beforeCall - 115_000);
 
     const stopRes = await fake.sandbox.fetch(new Request("https://sandbox/code/stop", { method: "POST" }));
     expect(stopRes.status).toBe(200);
@@ -516,7 +543,7 @@ describe("code control endpoints and alarm TTL", () => {
     expect(fake.storageMap.get("codeRunning")).toBe(true);
   });
 
-  it("alarm respects active leaseUntil and stops+parks after 60m VS Code idle", async () => {
+  it("alarm respects active leaseUntil, exposes stopping=true during idle save, and parks after 60m VS Code idle", async () => {
     const now = Date.now();
     const fake = fakeSandbox({
       running: true,
@@ -532,9 +559,25 @@ describe("code control endpoints and alarm TTL", () => {
     await fake.sandbox.alarm();
     expect(fake.container.destroy).not.toHaveBeenCalled();
 
-    // Now expire the lease: 70m > 60m CODE_IDLE_LIMIT_MS, so it saves, destroys, and parks.
+    let stoppingDuringSave: boolean | undefined;
+    fake.container.snapshotContainer.mockImplementationOnce(async () => {
+      fake.events.push("container.snapshot");
+      const res = await fake.sandbox.fetch(new Request("https://sandbox/status"));
+      const body = (await res.json()) as { stopping: boolean };
+      stoppingDuringSave = body.stopping;
+      return { id: "snap-new" };
+    });
+
+    // Now expire the lease and ensure there are unsaved changes: 70m > 60m CODE_IDLE_LIMIT_MS,
+    // so alarm() saves (exposing stopping=true), destroys, and parks.
     fake.storageMap.set("leaseUntil", now - 1000);
+    fake.storageMap.set("savedAt", now - 75 * 60_000);
     await fake.sandbox.alarm();
+    expect(stoppingDuringSave).toBe(true);
+    const afterStatus = (await (await fake.sandbox.fetch(new Request("https://sandbox/status"))).json()) as {
+      stopping: boolean;
+    };
+    expect(afterStatus.stopping).toBe(false);
     const dockerStopIdx = fake.events.findIndex((e) => e.includes("docker stop"));
     const snapshotIdx = fake.events.indexOf("container.snapshot");
     expect(dockerStopIdx).toBeGreaterThanOrEqual(0);

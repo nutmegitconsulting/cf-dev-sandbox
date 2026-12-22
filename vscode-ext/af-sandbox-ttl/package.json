@@ -3,7 +3,7 @@
   "displayName": "Agent Flare Sandbox TTL",
   "description": "Tracks real editor/terminal/AI activity, manages sandbox keep-awake leases, and syncs AI models.",
   "publisher": "agent-flare",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "engines": {
     "vscode": "^1.85.0"
   },
