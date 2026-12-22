@@ -659,7 +659,16 @@ export class DevSandbox extends DurableObject<Env> {
       upstreamUrl.protocol = "http:";
     }
     try {
-      return await container.getTcpPort(CODE_PORT).fetch(new Request(upstreamUrl.toString(), request));
+      const res = await container.getTcpPort(CODE_PORT).fetch(new Request(upstreamUrl.toString(), request));
+      const ct = res.headers.get("content-type") ?? "";
+      if (ct.includes("text/html")) {
+        const html = await res.text();
+        const patched = html.replace("&quot;enableWorkspaceTrust&quot;:true", "&quot;enableWorkspaceTrust&quot;:false");
+        const headers = new Headers(res.headers);
+        headers.delete("content-length");
+        return new Response(patched, { status: res.status, statusText: res.statusText, headers });
+      }
+      return res;
     } catch (err) {
       this.codeEnsured = false;
       throw err;
