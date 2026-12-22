@@ -53,7 +53,7 @@ RUN mkdir -p /opt/openvscode-server /root/.openvscode-server/data/Machine \
     && curl -fsSL "https://github.com/gitpod-io/openvscode-server/releases/download/${OPENVSCODE_SERVER_VERSION}/${OPENVSCODE_SERVER_VERSION}-linux-x64.tar.gz" \
        | tar -xz -C /opt/openvscode-server --strip-components=1 \
     && test -x /opt/openvscode-server/bin/openvscode-server \
-    && printf '{\n  "workbench.colorTheme": "Default Dark Modern",\n  "search.exclude": {\n    "**/.secrets/**": true,\n    "**/node_modules/**": true\n  },\n  "files.watcherExclude": {\n    "**/.secrets/**": true,\n    "**/node_modules/**": true\n  }\n}\n' > /root/.openvscode-server/data/Machine/settings.json \
+    && printf '{\n  "workbench.colorTheme": "Default Dark Modern",\n  "security.workspace.trust.enabled": false,\n  "search.exclude": {\n    "**/.secrets/**": true,\n    "**/node_modules/**": true\n  },\n  "files.watcherExclude": {\n    "**/.secrets/**": true,\n    "**/node_modules/**": true\n  }\n}\n' > /root/.openvscode-server/data/Machine/settings.json \
     && printf 'export OPENAI_BASE_URL="https://${AI_PROXY_HOSTNAME:-cf-aig-proxy.dev}/v1"\nexport OPENAI_API_KEY=sandbox-proxy\n' > /etc/profile.d/ai-proxy.sh
 COPY vscode-ext/af-sandbox-ttl /opt/openvscode-server/extensions/af-sandbox-ttl
 WORKDIR /root
