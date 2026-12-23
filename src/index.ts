@@ -856,14 +856,16 @@ export class DevSandbox extends DurableObject<Env> {
         503,
       );
     }
-    if (!running) {
+    if (!running || !s.codeRunning) {
       return json({ state: "stopped" }, 503);
     }
     const upstreamUrl = new URL(request.url);
     if (upstreamUrl.protocol === "https:") {
       upstreamUrl.protocol = "http:";
     }
-    return await this.container.getTcpPort(port).fetch(new Request(upstreamUrl.toString(), request));
+    const path = upstreamUrl.pathname.startsWith("/") ? upstreamUrl.pathname : `/${upstreamUrl.pathname}`;
+    upstreamUrl.pathname = `/proxy/${port}${path}`;
+    return await this.container.getTcpPort(CODE_PORT).fetch(new Request(upstreamUrl.toString(), request));
   }
 
   private async codeActivity(request: Request): Promise<Response> {

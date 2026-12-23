@@ -765,7 +765,9 @@ describe("code-port proxy, VSCODE_PROXY_URI, and X-AF-User-Label", () => {
       }),
     );
     expect(okRes.status).toBe(200);
-    expect(fake.container.getTcpPort).toHaveBeenCalledWith(40575);
+    expect(fake.container.getTcpPort).toHaveBeenCalledWith(3000);
+    const proxiedReq = fake.container.getTcpPort.mock.results[0].value.fetch.mock.calls[0][0] as Request;
+    expect(proxiedReq.url).toBe("http://40575-code-dev.hermes-test.app/proxy/40575/main.js");
 
     const parkedFake = fakeSandbox({ running: false, initialStorage: { parked: true, parkedReason: "idle" } });
     const parkedRes = await parkedFake.sandbox.fetch(
