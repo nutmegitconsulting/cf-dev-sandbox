@@ -8,6 +8,7 @@
 //
 // Environment variables:
 //   AF_LOCAL_INFERENCE_SERVICE_ID  (or LOCAL_INFERENCE_SERVICE_ID) optional VPC Service UUID
+//   AF_IMAGE                       (or SANDBOX_IMAGE) optional digest-pinned registry image ref
 //   SANDBOX_WRANGLER_IN            optional input config path (default: wrangler.jsonc)
 //   SANDBOX_WRANGLER_OUT           optional output config path (default: wrangler.local.jsonc)
 import { readFileSync, writeFileSync } from "node:fs";
@@ -18,8 +19,10 @@ const AI_PROXY_SLOT = "// AI_PROXY_SERVICE_SLOT";
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const WORKER_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
+const DIGEST_IMAGE_RE = /^registry\.cloudflare\.com\/[a-f0-9]{32}\/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*@sha256:[a-f0-9]{64}$/;
+const DOCKERFILE_IMAGE_RE = /"images"\s*:\s*\{\s*"sandbox"\s*:\s*\{\s*"dockerfile"\s*:\s*"\.\/Dockerfile"\s*\}\s*\}/;
 
-export function renderWranglerConfig(templateText, serviceId, aiProxyWorker = "", aiProxyHostname = "") {
+export function renderWranglerConfig(templateText, serviceId, aiProxyWorker = "", aiProxyHostname = "", sandboxImage = "") {
   if (!templateText.includes(SLOT)) {
     throw new Error(`template does not contain ${SLOT}`);
   }
@@ -56,6 +59,19 @@ export function renderWranglerConfig(templateText, serviceId, aiProxyWorker = ""
     out = out.replace(/"AI_PROXY_HOSTNAME":\s*"[^"]*"/, `"AI_PROXY_HOSTNAME": "${host}"`);
   }
 
+  const img = (sandboxImage ?? "").trim();
+  if (img) {
+    if (!DIGEST_IMAGE_RE.test(img)) {
+      throw new Error(
+        `AF_IMAGE "${img}" must be a digest-pinned Cloudflare managed registry image (registry.cloudflare.com/<account-id>/<repo>@sha256:<64-hex>)`,
+      );
+    }
+    if (!DOCKERFILE_IMAGE_RE.test(out)) {
+      throw new Error('template does not contain "images": { "sandbox": { "dockerfile": "./Dockerfile" } }');
+    }
+    out = out.replace(DOCKERFILE_IMAGE_RE, `"images": { "sandbox": { "image": "${img}" } }`);
+  }
+
   return out;
 }
 
@@ -81,10 +97,17 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     const serviceId = process.env.AF_LOCAL_INFERENCE_SERVICE_ID || process.env.LOCAL_INFERENCE_SERVICE_ID || "";
     const aiProxyWorker = process.env.AF_AI_PROXY_WORKER || process.env.AI_PROXY_WORKER || "";
     const aiProxyHostname = process.env.AF_AI_PROXY_HOSTNAME || process.env.AI_PROXY_HOSTNAME || "";
-    const rendered = renderWranglerConfig(readFileSync(input, "utf8"), serviceId, aiProxyWorker, aiProxyHostname);
+    const sandboxImage = process.env.AF_IMAGE || process.env.SANDBOX_IMAGE || "";
+    const rendered = renderWranglerConfig(
+      readFileSync(input, "utf8"),
+      serviceId,
+      aiProxyWorker,
+      aiProxyHostname,
+      sandboxImage,
+    );
     writeFileSync(output, rendered);
     console.log(
-      `wrote ${output} from ${input}${serviceId.trim() ? " (with LOCAL_INFERENCE)" : " (without LOCAL_INFERENCE)"}${aiProxyWorker.trim() ? " (with AI_PROXY)" : ""}`,
+      `wrote ${output} from ${input}${serviceId.trim() ? " (with LOCAL_INFERENCE)" : " (without LOCAL_INFERENCE)"}${aiProxyWorker.trim() ? " (with AI_PROXY)" : ""}${sandboxImage.trim() ? " (with pinned image)" : ""}`,
     );
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));

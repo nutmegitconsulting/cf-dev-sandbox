@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import { renderWranglerConfig } from "../scripts/render-wrangler.mjs";
 
 const SAMPLE_UUID = "11111111-2222-3333-4444-555555555555";
+const SAMPLE_DIGEST_IMAGE =
+  "registry.cloudflare.com/0123456789abcdef0123456789abcdef/cf-dev-sandbox-devsandbox-sandbox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
 
 function stripJsoncComments(text) {
   return text.replace(/^\s*\/\/.*$/gm, "");
@@ -29,6 +31,7 @@ describe("renderWranglerConfig", () => {
       expect(parsed.services).toBeUndefined();
       expect(parsed.vars.CODE_IDLE_MINUTES).toBe("60");
       expect(parsed.vars.AI_PROXY_HOSTNAME).toBe("cf-aig-proxy.dev");
+      expect(parsed.containers[0].images.sandbox).toEqual({ dockerfile: "./Dockerfile" });
       expect(rendered).not.toContain("LOCAL_INFERENCE_VPC_SLOT");
       expect(rendered).not.toContain("AI_PROXY_SERVICE_SLOT");
     });
@@ -41,6 +44,15 @@ describe("renderWranglerConfig", () => {
       expect(parsed.services).toEqual([{ binding: "AI_PROXY", service: "cf-ai-proxy" }]);
       expect(parsed.vars.AI_PROXY_HOSTNAME).toBe("ai.custom.dev");
     });
+
+    it(`replaces images.sandbox dockerfile with digest-pinned registry image in ${file}`, () => {
+      const template = readFileSync(file, "utf8");
+      const rendered = renderWranglerConfig(template, "", "", "", SAMPLE_DIGEST_IMAGE);
+      const parsed = JSON.parse(stripJsoncComments(rendered));
+
+      expect(parsed.containers[0].images.sandbox).toEqual({ image: SAMPLE_DIGEST_IMAGE });
+      expect(parsed.containers[0].images.sandbox.dockerfile).toBeUndefined();
+    });
   }
 
   it("rejects non-UUID service IDs", () => {
@@ -52,5 +64,27 @@ describe("renderWranglerConfig", () => {
     const template = readFileSync("wrangler.jsonc", "utf8");
     expect(() => renderWranglerConfig(template, "", "BAD_WORKER")).toThrow(/invalid/);
     expect(() => renderWranglerConfig(template, "", "", "not a host")).toThrow(/invalid/);
+  });
+
+  it("rejects tag-only or non-Cloudflare registry image refs", () => {
+    const template = readFileSync("wrangler.jsonc", "utf8");
+    expect(() =>
+      renderWranglerConfig(
+        template,
+        "",
+        "",
+        "",
+        "registry.cloudflare.com/0123456789abcdef0123456789abcdef/cf-dev-sandbox-devsandbox-sandbox:ch-0123456789abcdef",
+      ),
+    ).toThrow(/digest-pinned/);
+    expect(() =>
+      renderWranglerConfig(
+        template,
+        "",
+        "",
+        "",
+        "docker.io/library/node@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      ),
+    ).toThrow(/digest-pinned/);
   });
 });
