@@ -14,21 +14,49 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const SLOT = "// LOCAL_INFERENCE_VPC_SLOT";
+const AI_PROXY_SLOT = "// AI_PROXY_SERVICE_SLOT";
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const WORKER_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
 
-export function renderWranglerConfig(templateText, serviceId) {
+export function renderWranglerConfig(templateText, serviceId, aiProxyWorker = "", aiProxyHostname = "") {
   if (!templateText.includes(SLOT)) {
     throw new Error(`template does not contain ${SLOT}`);
   }
+  let out = templateText;
   const trimmed = (serviceId ?? "").trim();
   if (!trimmed) {
-    return templateText.replace(new RegExp(`^[ \\t]*${SLOT}\\r?\\n`, "m"), "");
+    out = out.replace(new RegExp(`^[ \\t]*${SLOT}\\r?\\n`, "m"), "");
+  } else {
+    if (!UUID_RE.test(trimmed)) {
+      throw new Error(`LOCAL_INFERENCE service ID "${trimmed}" does not look like a UUID`);
+    }
+    const block = `"vpc_services": [{ "binding": "LOCAL_INFERENCE", "service_id": "${trimmed}", "remote": true }],`;
+    out = out.replace(SLOT, block);
   }
-  if (!UUID_RE.test(trimmed)) {
-    throw new Error(`LOCAL_INFERENCE service ID "${trimmed}" does not look like a UUID`);
+
+  if (out.includes(AI_PROXY_SLOT)) {
+    const proxyName = (aiProxyWorker ?? "").trim();
+    if (!proxyName) {
+      out = out.replace(new RegExp(`^[ \\t]*${AI_PROXY_SLOT}\\r?\\n`, "m"), "");
+    } else {
+      if (!WORKER_RE.test(proxyName)) {
+        throw new Error(`AI_PROXY worker name "${proxyName}" is invalid`);
+      }
+      const block = `"services": [{ "binding": "AI_PROXY", "service": "${proxyName}" }],`;
+      out = out.replace(AI_PROXY_SLOT, block);
+    }
   }
-  const block = `"vpc_services": [{ "binding": "LOCAL_INFERENCE", "service_id": "${trimmed}", "remote": true }],`;
-  return templateText.replace(SLOT, block);
+
+  const host = (aiProxyHostname ?? "").trim();
+  if (host) {
+    if (!HOSTNAME_RE.test(host)) {
+      throw new Error(`AI_PROXY_HOSTNAME "${host}" is invalid`);
+    }
+    out = out.replace(/"AI_PROXY_HOSTNAME":\s*"[^"]*"/, `"AI_PROXY_HOSTNAME": "${host}"`);
+  }
+
+  return out;
 }
 
 function parseArgs(argv) {
@@ -51,9 +79,13 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     const input = args.config || process.env.SANDBOX_WRANGLER_IN || "wrangler.jsonc";
     const output = args.out || process.env.SANDBOX_WRANGLER_OUT || "wrangler.local.jsonc";
     const serviceId = process.env.AF_LOCAL_INFERENCE_SERVICE_ID || process.env.LOCAL_INFERENCE_SERVICE_ID || "";
-    const rendered = renderWranglerConfig(readFileSync(input, "utf8"), serviceId);
+    const aiProxyWorker = process.env.AF_AI_PROXY_WORKER || process.env.AI_PROXY_WORKER || "";
+    const aiProxyHostname = process.env.AF_AI_PROXY_HOSTNAME || process.env.AI_PROXY_HOSTNAME || "";
+    const rendered = renderWranglerConfig(readFileSync(input, "utf8"), serviceId, aiProxyWorker, aiProxyHostname);
     writeFileSync(output, rendered);
-    console.log(`wrote ${output} from ${input}${serviceId.trim() ? " (with LOCAL_INFERENCE)" : " (without LOCAL_INFERENCE)"}`);
+    console.log(
+      `wrote ${output} from ${input}${serviceId.trim() ? " (with LOCAL_INFERENCE)" : " (without LOCAL_INFERENCE)"}${aiProxyWorker.trim() ? " (with AI_PROXY)" : ""}`,
+    );
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
     process.exit(1);
