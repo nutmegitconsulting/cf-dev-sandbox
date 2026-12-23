@@ -16,7 +16,7 @@ vi.mock("cloudflare:workers", () => {
   return { DurableObject: MockDurableObject, WorkerEntrypoint: MockWorkerEntrypoint };
 });
 
-import { AiProxyGateway, DevSandbox, SandboxControlGateway } from "../src/index";
+import { AiProxyGateway, CODE_SERVER_TARBALL_SHA256, DevSandbox, SandboxControlGateway } from "../src/index";
 import { TTL_EXT_JS_B64, TTL_EXT_PACKAGE_JSON_B64, TTL_EXT_VERSION } from "../src/ttl-extension";
 
 
@@ -264,11 +264,17 @@ describe("HTTPS AI proxy outbound intercept & AiProxyGateway", () => {
       new Request("http://ai.internal/v1/models", {
         headers: {
           Authorization: "Bearer spoofed",
+          Cookie: "session=evil",
           "X-AF-User": "evil",
           "X-AF-Surface": "hermes",
+          "X-AF-Admin": "true",
+          "X-AF-Admin-Prefix": "/admin",
+          "X-Sandbox-Key": "spoofed-sandbox",
           "CF-Access-Client-Id": "id",
           "CF-Access-Client-Secret": "secret",
           "Cf-Access-Jwt-Assertion": "jwt",
+          "cf-access-custom": "spoofed",
+          "X-Custom-Keep": "ok",
         },
       }),
     );
@@ -277,9 +283,71 @@ describe("HTTPS AI proxy outbound intercept & AiProxyGateway", () => {
     expect(forwarded?.headers.get("X-AF-User")).toBe("af-alice");
     expect(forwarded?.headers.get("X-AF-Surface")).toBe("vscode");
     expect(forwarded?.headers.get("Authorization")).toBeNull();
+    expect(forwarded?.headers.get("Cookie")).toBeNull();
+    expect(forwarded?.headers.get("X-AF-Admin")).toBeNull();
+    expect(forwarded?.headers.get("X-AF-Admin-Prefix")).toBeNull();
+    expect(forwarded?.headers.get("X-Sandbox-Key")).toBeNull();
     expect(forwarded?.headers.get("CF-Access-Client-Id")).toBeNull();
     expect(forwarded?.headers.get("CF-Access-Client-Secret")).toBeNull();
     expect(forwarded?.headers.get("Cf-Access-Jwt-Assertion")).toBeNull();
+    expect(forwarded?.headers.get("cf-access-custom")).toBeNull();
+    expect(forwarded?.headers.get("X-Custom-Keep")).toBe("ok");
+  });
+
+  it("AiProxyGateway rejects non-/v1/ paths with 403", async () => {
+    const aiProxy = {
+      fetch: vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 })),
+    };
+    const gw = new AiProxyGateway(
+      { props: { sub: "af-alice" } } as never,
+      { AI_PROXY: aiProxy } as never,
+    );
+
+    for (const badUrl of [
+      "http://ai.internal/admin/users",
+      "http://ai.internal/v1",
+      "http://ai.internal/v1/../admin/users",
+      "http://ai.internal/",
+    ]) {
+      const res = await gw.fetch(new Request(badUrl));
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ error: "forbidden path" });
+    }
+    expect(aiProxy.fetch).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when sandbox identity is missing/invalid or AiProxyGateway export is unavailable", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    for (const [label, sandboxKey, idName] of [
+      ["missing both", undefined, undefined],
+      ["invalid stored key", "bad key!", "af-user-1"],
+      ["invalid ctx.id.name", undefined, "invalid/name"],
+    ] as const) {
+      const fake = fakeSandbox({
+        running: false,
+        withAiProxy: true,
+        ...(sandboxKey ? { initialStorage: { sandboxKey } } : {}),
+      });
+      (fake.ctx as { id: { name?: string } }).id = { name: idName };
+
+      await (fake.sandbox as any).boot();
+
+      expect(fake.calls.some((c) => c.addr === "cf-aig-proxy.dev"), label).toBe(false);
+      expect(fake.calls.some((c) => c.addr === "sandbox-ctl.internal"), label).toBe(false);
+      expect(fake.ctx.exports.AiProxyGateway, label).not.toHaveBeenCalled();
+      expect(fake.ctx.exports.SandboxControlGateway, label).not.toHaveBeenCalled();
+    }
+
+    const noExport = fakeSandbox({ running: false, withAiProxy: true });
+    delete (noExport.ctx.exports as { AiProxyGateway?: unknown }).AiProxyGateway;
+    await (noExport.sandbox as any).boot();
+    expect(noExport.calls.some((c) => c.addr === "cf-aig-proxy.dev")).toBe(false);
+    expect(warn).toHaveBeenCalledWith(
+      "[cf-dev-sandbox] skipping ai proxy intercept: AiProxyGateway export unavailable",
+    );
+
+    warn.mockRestore();
   });
 
   it("AiProxyGateway returns 503 when AI_PROXY is unbound", async () => {
@@ -382,6 +450,12 @@ describe("code-server lazy-start, root proxy, and parked gate", () => {
     expect(fake.container.start).toHaveBeenCalledTimes(1);
     const codeStartScript = fake.execCalls.find((argv) => (argv[2] ?? "").includes("/opt/code-server/bin/code-server"))?.[2] ?? "";
     expect(codeStartScript).toContain("rm -rf /opt/openvscode-server /root/.openvscode-server");
+    expect(codeStartScript).toContain("curl -fsSL -o /tmp/code-server.tar.gz");
+    expect(codeStartScript).toContain(CODE_SERVER_TARBALL_SHA256);
+    expect(codeStartScript).toContain("sha256sum -c -");
+    expect(codeStartScript).toContain("tar -xzf /tmp/code-server.tar.gz -C /opt/code-server --strip-components=1");
+    expect(codeStartScript).toContain("rm -f /tmp/code-server.tar.gz");
+    expect(codeStartScript).not.toMatch(/curl[^\n]*\|\s*tar/);
     expect(codeStartScript).toContain("/opt/code-server/bin/code-server --bind-addr 0.0.0.0:3000 --auth none --disable-telemetry --disable-update-check --disable-workspace-trust");
     expect(codeStartScript).toContain("Google.google-antigravity");
     expect(codeStartScript).toContain("AI_PROXY_HOSTNAME");
@@ -619,5 +693,21 @@ describe("code control endpoints and alarm TTL", () => {
     };
     expect(parkedStatus.parked).toBe(true);
     expect(parkedStatus.parked_reason).toBe("idle");
+  });
+});
+
+describe("code-server tarball integrity in Dockerfile", () => {
+  it("pins CODE_SERVER_SHA256, verifies with sha256sum -c -, extracts, cleans up, and avoids curl | tar", async () => {
+    const fsSpec = "node:fs";
+    const { readFileSync } = (await import(/* @vite-ignore */ fsSpec)) as {
+      readFileSync: (path: string, encoding: string) => string;
+    };
+    const dockerfile = readFileSync("Dockerfile", "utf8");
+    expect(dockerfile).toContain(`ARG CODE_SERVER_SHA256=${CODE_SERVER_TARBALL_SHA256}`);
+    expect(dockerfile).toContain("curl -fsSL -o /tmp/code-server.tar.gz");
+    expect(dockerfile).toContain("sha256sum -c -");
+    expect(dockerfile).toContain("tar -xzf /tmp/code-server.tar.gz -C /opt/code-server --strip-components=1");
+    expect(dockerfile).toContain("rm -f /tmp/code-server.tar.gz");
+    expect(dockerfile).not.toMatch(/curl[\s\S]{0,300}\|\s*tar/);
   });
 });

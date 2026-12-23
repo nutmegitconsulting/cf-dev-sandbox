@@ -47,14 +47,17 @@ RUN mkdir -p /workspace /etc/docker /usr/local/share/ca-certificates \
 # Browser-based VS Code (coder/code-server), lazy-started on port 3000 only when opened via code subdomain.
 # Bundles GitHub.copilot-chat (native Chat + Custom Endpoints via chatLanguageModels.json + optional Copilot sign-in).
 ARG CODE_SERVER_VERSION=4.151.0
+ARG CODE_SERVER_SHA256=91df6a8166151ff511b353a9e6b55eb07ac510c72f22d1ec2b6283e97a3bdd1a
 ARG ANTIGRAVITY_EXT_ID=Google.google-antigravity
 ENV AF_SANDBOX_RELAY_URL=http://sandbox-ctl.internal \
     AF_CODE_USER_DATA_DIR=/root/.local/share/code-server \
     NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 RUN mkdir -p /opt/code-server /root/.local/share/code-server/User/globalStorage /root/.local/share/code-server/Machine /root/.local/share/code-server/extensions \
-    && curl -fsSL "https://github.com/coder/code-server/releases/download/v${CODE_SERVER_VERSION}/code-server-${CODE_SERVER_VERSION}-linux-amd64.tar.gz" \
-       | tar -xz -C /opt/code-server --strip-components=1 \
+    && (trap 'rm -f /tmp/code-server.tar.gz' EXIT; \
+        curl -fsSL -o /tmp/code-server.tar.gz "https://github.com/coder/code-server/releases/download/v${CODE_SERVER_VERSION}/code-server-${CODE_SERVER_VERSION}-linux-amd64.tar.gz" \
+        && printf '%s  /tmp/code-server.tar.gz\n' "${CODE_SERVER_SHA256}" | sha256sum -c - \
+        && tar -xzf /tmp/code-server.tar.gz -C /opt/code-server --strip-components=1) \
     && test -x /opt/code-server/bin/code-server \
     && test -f /opt/code-server/lib/vscode/extensions/copilot/package.json \
     && printf '%s\n' "${CODE_SERVER_VERSION}" > /opt/code-server/.af-version \
