@@ -68,6 +68,20 @@ export interface Env {
   AI_PROXY_HOSTNAME?: string;
   /** Optional idle timeout in minutes when VS Code is active (default 20). */
   CODE_IDLE_MINUTES?: string;
+  /** Optional public hostname for code-server (e.g. code-dev.hermes-test.app). */
+  CODE_HOSTNAME?: string;
+}
+
+const EMAIL_RE = /^[^\s@<>"']{1,128}@[^\s@<>"']{1,128}$/;
+const CODE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
+
+export function parseProxyPort(raw: string | null): number | null {
+  if (!raw || !/^\d{4,5}$/.test(raw.trim())) return null;
+  const port = Number(raw.trim());
+  if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === CODE_PORT) {
+    return null;
+  }
+  return port;
 }
 
 /**
@@ -88,11 +102,13 @@ const ANTIGRAVITY_EXT_ID = "Google.google-antigravity";
 
 export interface AiProxyGatewayProps {
   sub: string;
+  email?: string;
 }
 
 /**
  * Outbound HTTP intercept gateway for `http://ai.internal/v1` from inside DevSandbox.
- * Strips container-supplied auth/identity headers and stamps verified `X-AF-User` and `X-AF-Surface: vscode`.
+ * Strips container-supplied auth/identity headers and stamps verified `X-AF-User`,
+ * optional `X-AF-User-Label`, and `X-AF-Surface: vscode`.
  */
 export class AiProxyGateway extends WorkerEntrypoint<Env, AiProxyGatewayProps> {
   async fetch(request: Request): Promise<Response> {
@@ -117,6 +133,9 @@ export class AiProxyGateway extends WorkerEntrypoint<Env, AiProxyGatewayProps> {
       }
     }
     headers.set("X-AF-User", this.ctx.props.sub);
+    if (this.ctx.props.email) {
+      headers.set("X-AF-User-Label", this.ctx.props.email);
+    }
     headers.set("X-AF-Surface", "vscode");
     return this.env.AI_PROXY.fetch(new Request(request, { headers }));
   }
@@ -183,6 +202,10 @@ interface State {
   codeRunning?: boolean;
   /** Sandbox key (from X-Sandbox-Key) used as X-AF-User for ai.internal. */
   sandboxKey?: string;
+  /** Verified Access email (from X-Sandbox-User-Email) forwarded as X-AF-User-Label. */
+  userEmail?: string;
+  /** Public code-server hostname (from X-Sandbox-Code-Hostname) for VSCODE_PROXY_URI & AGY_ALLOWED_DOMAINS. */
+  codeHostname?: string;
 }
 
 const json = (body: unknown, status = 200) => Response.json(body, { status });
@@ -302,7 +325,12 @@ export class DevSandbox extends DurableObject<Env> {
         console.warn("[cf-dev-sandbox] skipping ai proxy intercept: AiProxyGateway export unavailable");
         return;
       }
-      await container.interceptOutboundHttps(this.aiProxyHostname, exportsObj.AiProxyGateway({ props: { sub } }));
+      await container.interceptOutboundHttps(
+        this.aiProxyHostname,
+        exportsObj.AiProxyGateway({
+          props: { sub, ...(s.userEmail ? { email: s.userEmail } : {}) },
+        }),
+      );
     } catch (err) {
       console.warn(`[cf-dev-sandbox] ai proxy intercept failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -355,6 +383,8 @@ export class DevSandbox extends DurableObject<Env> {
       "parkedReason",
       "codeRunning",
       "sandboxKey",
+      "userEmail",
+      "codeHostname",
     ]);
     return Object.fromEntries(entries) as State;
   }
@@ -461,11 +491,18 @@ export class DevSandbox extends DurableObject<Env> {
       await this.ctx.storage.delete("parkedReason");
       await this.container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
 
+      const sBefore = await this.state();
+      const rawCodeHost = (sBefore.codeHostname || this.env.CODE_HOSTNAME || "").trim().toLowerCase();
+      const codeHost = CODE_HOST_RE.test(rawCodeHost) ? rawCodeHost : "";
+      const vscodeProxyUri = codeHost ? `https://{{port}}-${codeHost}` : "";
+      const agyAllowedDomains = codeHost || "";
+
       const script = [
         "set -euo pipefail",
         // Kill processes referencing a prefix without ever matching this `bash -lc` script itself.
         `kill_prefix() { node -e 'const fs=require("fs"),prefix=process.argv[1],skip=new Set([String(process.pid),String(process.ppid)]);for(const e of fs.readdirSync("/proc")){if(!/^\\d+$/.test(e)||skip.has(e))continue;try{const a=fs.readFileSync("/proc/"+e+"/cmdline","utf8").split("\\0").filter(Boolean);if(!a.length||a.includes("-c")||a.includes("-lc")||a.includes("-e"))continue;if(a.some((s)=>s.startsWith(prefix))){try{process.kill(Number(e),"SIGTERM")}catch{}}}catch{}}' "$1"; }`,
         `code_has_flag() { node -e 'const fs=require("fs"),prefix=process.argv[1],flag=process.argv[2],skip=new Set([String(process.pid),String(process.ppid)]);let ok=false;for(const e of fs.readdirSync("/proc")){if(!/^\\d+$/.test(e)||skip.has(e))continue;try{const a=fs.readFileSync("/proc/"+e+"/cmdline","utf8").split("\\0").filter(Boolean);if(!a.length||a.includes("-c")||a.includes("-lc")||a.includes("-e"))continue;if(a.some((s)=>s.startsWith(prefix))&&a.includes(flag)){ok=true;break}}catch{}}process.exit(ok?0:1)' "/opt/code-server/" "$1"; }`,
+        `code_has_env() { node -e 'const fs=require("fs"),prefix=process.argv[1],entry=process.argv[2],skip=new Set([String(process.pid),String(process.ppid)]);let ok=false;for(const e of fs.readdirSync("/proc")){if(!/^\\d+$/.test(e)||skip.has(e))continue;try{const a=fs.readFileSync("/proc/"+e+"/cmdline","utf8").split("\\0").filter(Boolean);if(!a.length||a.includes("-c")||a.includes("-lc")||a.includes("-e"))continue;if(!a.some((s)=>s.startsWith(prefix)))continue;const envs=fs.readFileSync("/proc/"+e+"/environ","utf8").split("\\0");if(envs.includes(entry)){ok=true;break}}catch{}}process.exit(ok?0:1)' "/opt/code-server/" "$1"; }`,
         "if [ -d /opt/openvscode-server ] || [ -d /root/.openvscode-server ]; then",
         "  kill_prefix '/opt/openvscode-server/'",
         "  sleep 0.5",
@@ -522,12 +559,24 @@ export class DevSandbox extends DurableObject<Env> {
         `export AI_PROXY_HOSTNAME="${this.aiProxyHostname}"`,
         `export NODE_EXTRA_CA_CERTS="/etc/cloudflare/certs/cloudflare-containers-ca.crt"`,
         `export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"`,
+        ...(codeHost
+          ? [
+              `export VSCODE_PROXY_URI="${vscodeProxyUri}"`,
+              `export AGY_ALLOWED_DOMAINS="${agyAllowedDomains}"`,
+            ]
+          : []),
         `node -e 'require("/opt/code-server/lib/vscode/extensions/af-sandbox-ttl/extension.js").syncAiModels().catch(()=>{})' || true`,
         `check_port() { node -e "require('net').connect(${CODE_PORT},'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))" 2>/dev/null; }`,
         `mkdir -p "${CODE_USER_DATA_DIR}/User/globalStorage"`,
         `state_db="${CODE_USER_DATA_DIR}/User/globalStorage/state.vscdb"`,
         `state_needs_fix="$(python3 -c 'import json, os, sqlite3, sys; p = sys.argv[1];\nif not os.path.exists(p): print("1"); raise SystemExit(0)\ntry:\n  con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)\n  row = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("builtinChatExtensionEnablementMigration",)).fetchone()\n  mig = row[0].decode() if isinstance(row[0], bytes) else str(row[0]) if row else ""\n  drow = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("extensionsIdentifiers/disabled",)).fetchone()\n  con.close()\n  if mig != "true": print("1"); raise SystemExit(0)\n  if drow:\n    raw = drow[0].decode() if isinstance(drow[0], bytes) else str(drow[0])\n    arr = json.loads(raw)\n    if isinstance(arr, list) and any(isinstance(x, dict) and str(x.get("id", "")).lower() == "github.copilot-chat" for x in arr): print("1"); raise SystemExit(0)\n  print("0")\nexcept Exception:\n  print("1")' "$state_db")"`,
-        'if check_port && ( [ "$ext_changed" = "1" ] || [ "$settings_changed" = "1" ] || [ "$state_needs_fix" = "1" ] || [ "$ca_changed" = "1" ] || ! code_has_flag "--disable-workspace-trust" ); then',
+        'code_env_needs_restart=0',
+        ...(codeHost
+          ? [
+              `if check_port && ( ! code_has_env "VSCODE_PROXY_URI=${vscodeProxyUri}" || ! code_has_env "AGY_ALLOWED_DOMAINS=${agyAllowedDomains}" ); then code_env_needs_restart=1; fi`,
+            ]
+          : []),
+        'if check_port && ( [ "$ext_changed" = "1" ] || [ "$settings_changed" = "1" ] || [ "$state_needs_fix" = "1" ] || [ "$ca_changed" = "1" ] || [ "$code_env_needs_restart" = "1" ] || ! code_has_flag "--disable-workspace-trust" ); then',
         "  kill_prefix '/opt/code-server/'",
         "  for i in $(seq 1 20); do",
         "    if ! check_port; then break; fi",
@@ -710,9 +759,37 @@ export class DevSandbox extends DurableObject<Env> {
       if (existing !== key) await this.ctx.storage.put("sandboxKey", key);
     }
 
-    if (request.headers.get("X-Sandbox-Surface") === "code") {
+    const emailHeader = request.headers.get("X-Sandbox-User-Email")?.trim().toLowerCase();
+    if (emailHeader && EMAIL_RE.test(emailHeader)) {
+      const existingEmail = await this.ctx.storage.get<string>("userEmail");
+      if (existingEmail !== emailHeader) {
+        await this.ctx.storage.put("userEmail", emailHeader);
+        if (this.ctx.container?.running) {
+          await this.registerAiProxyIntercept();
+        }
+      }
+    }
+
+    const codeHostHeader = request.headers.get("X-Sandbox-Code-Hostname")?.trim().toLowerCase();
+    if (codeHostHeader && CODE_HOST_RE.test(codeHostHeader)) {
+      const existingHost = await this.ctx.storage.get<string>("codeHostname");
+      if (existingHost !== codeHostHeader) {
+        await this.ctx.storage.put("codeHostname", codeHostHeader);
+        this.codeEnsured = false;
+      }
+    }
+
+    const surface = request.headers.get("X-Sandbox-Surface");
+    if (surface === "code") {
       try {
         return await this.proxyCode(request);
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+    if (surface === "code-port") {
+      try {
+        return await this.proxyCodePort(request);
       } catch (err) {
         return json({ error: err instanceof Error ? err.message : String(err) }, 500);
       }
@@ -760,6 +837,33 @@ export class DevSandbox extends DurableObject<Env> {
       this.codeEnsured = false;
       throw err;
     }
+  }
+
+  private async proxyCodePort(request: Request): Promise<Response> {
+    const port = parseProxyPort(request.headers.get("X-Sandbox-Port"));
+    if (port === null) {
+      return json({ error: "invalid port" }, 400);
+    }
+    const running = this.ctx.container?.running ?? false;
+    const s = await this.state();
+    const blocked = wakeBlockReason(running, Boolean(s.parked), request.headers.get("X-Sandbox-May-Start"));
+    if (blocked) {
+      return json(
+        {
+          state: blocked,
+          ...(blocked === "parked" ? { reason: s.parkedReason ?? "idle" } : {}),
+        },
+        503,
+      );
+    }
+    if (!running) {
+      return json({ state: "stopped" }, 503);
+    }
+    const upstreamUrl = new URL(request.url);
+    if (upstreamUrl.protocol === "https:") {
+      upstreamUrl.protocol = "http:";
+    }
+    return await this.container.getTcpPort(port).fetch(new Request(upstreamUrl.toString(), request));
   }
 
   private async codeActivity(request: Request): Promise<Response> {

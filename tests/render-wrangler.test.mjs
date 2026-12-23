@@ -53,6 +53,14 @@ describe("renderWranglerConfig", () => {
       expect(parsed.containers[0].images.sandbox).toEqual({ image: SAMPLE_DIGEST_IMAGE });
       expect(parsed.containers[0].images.sandbox.dockerfile).toBeUndefined();
     });
+
+    it(`injects CODE_HOSTNAME into ${file} when set`, () => {
+      const template = readFileSync(file, "utf8");
+      const rendered = renderWranglerConfig(template, "", "", "", "", "code-dev.hermes-test.app");
+      const parsed = JSON.parse(stripJsoncComments(rendered));
+
+      expect(parsed.vars.CODE_HOSTNAME).toBe("code-dev.hermes-test.app");
+    });
   }
 
   it("rejects non-UUID service IDs", () => {
