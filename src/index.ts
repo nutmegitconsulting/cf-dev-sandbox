@@ -75,15 +75,6 @@ export interface Env {
 const EMAIL_RE = /^[^\s@<>"']{1,128}@[^\s@<>"']{1,128}$/;
 const CODE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
 
-export function parseProxyPort(raw: string | null): number | null {
-  if (!raw || !/^\d{4,5}$/.test(raw.trim())) return null;
-  const port = Number(raw.trim());
-  if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === CODE_PORT) {
-    return null;
-  }
-  return port;
-}
-
 /**
  * Fake hostname the container uses to reach the private inference endpoint. The
  * outbound intercept registered on the container routes it to the VPC Service
@@ -204,7 +195,7 @@ interface State {
   sandboxKey?: string;
   /** Verified Access email (from X-Sandbox-User-Email) forwarded as X-AF-User-Label. */
   userEmail?: string;
-  /** Public code-server hostname (from X-Sandbox-Code-Hostname) for VSCODE_PROXY_URI & AGY_ALLOWED_DOMAINS. */
+  /** Public code-server hostname (from X-Sandbox-Code-Hostname) for AGY_ALLOWED_DOMAINS. */
   codeHostname?: string;
 }
 
@@ -494,7 +485,6 @@ export class DevSandbox extends DurableObject<Env> {
       const sBefore = await this.state();
       const rawCodeHost = (sBefore.codeHostname || this.env.CODE_HOSTNAME || "").trim().toLowerCase();
       const codeHost = CODE_HOST_RE.test(rawCodeHost) ? rawCodeHost : "";
-      const vscodeProxyUri = codeHost ? `https://{{port}}-${codeHost}` : "";
       const agyAllowedDomains = codeHost || "";
 
       const script = [
@@ -503,6 +493,7 @@ export class DevSandbox extends DurableObject<Env> {
         `kill_prefix() { node -e 'const fs=require("fs"),prefix=process.argv[1],skip=new Set([String(process.pid),String(process.ppid)]);for(const e of fs.readdirSync("/proc")){if(!/^\\d+$/.test(e)||skip.has(e))continue;try{const a=fs.readFileSync("/proc/"+e+"/cmdline","utf8").split("\\0").filter(Boolean);if(!a.length||a.includes("-c")||a.includes("-lc")||a.includes("-e"))continue;if(a.some((s)=>s.startsWith(prefix))){try{process.kill(Number(e),"SIGTERM")}catch{}}}catch{}}' "$1"; }`,
         `code_has_flag() { node -e 'const fs=require("fs"),prefix=process.argv[1],flag=process.argv[2],skip=new Set([String(process.pid),String(process.ppid)]);let ok=false;for(const e of fs.readdirSync("/proc")){if(!/^\\d+$/.test(e)||skip.has(e))continue;try{const a=fs.readFileSync("/proc/"+e+"/cmdline","utf8").split("\\0").filter(Boolean);if(!a.length||a.includes("-c")||a.includes("-lc")||a.includes("-e"))continue;if(a.some((s)=>s.startsWith(prefix))&&a.includes(flag)){ok=true;break}}catch{}}process.exit(ok?0:1)' "/opt/code-server/" "$1"; }`,
         `code_has_env() { node -e 'const fs=require("fs"),prefix=process.argv[1],entry=process.argv[2],skip=new Set([String(process.pid),String(process.ppid)]);let ok=false;for(const e of fs.readdirSync("/proc")){if(!/^\\d+$/.test(e)||skip.has(e))continue;try{const a=fs.readFileSync("/proc/"+e+"/cmdline","utf8").split("\\0").filter(Boolean);if(!a.length||a.includes("-c")||a.includes("-lc")||a.includes("-e"))continue;if(!a.some((s)=>s.startsWith(prefix)))continue;const envs=fs.readFileSync("/proc/"+e+"/environ","utf8").split("\\0");if(envs.includes(entry)){ok=true;break}}catch{}}process.exit(ok?0:1)' "/opt/code-server/" "$1"; }`,
+        `code_has_env_prefix() { node -e 'const fs=require("fs"),prefix=process.argv[1],envPrefix=process.argv[2],skip=new Set([String(process.pid),String(process.ppid)]);let ok=false;for(const e of fs.readdirSync("/proc")){if(!/^\\d+$/.test(e)||skip.has(e))continue;try{const a=fs.readFileSync("/proc/"+e+"/cmdline","utf8").split("\\0").filter(Boolean);if(!a.length||a.includes("-c")||a.includes("-lc")||a.includes("-e"))continue;if(!a.some((s)=>s.startsWith(prefix)))continue;const envs=fs.readFileSync("/proc/"+e+"/environ","utf8").split("\\0");if(envs.some((v)=>v.startsWith(envPrefix))){ok=true;break}}catch{}}process.exit(ok?0:1)' "/opt/code-server/" "$1"; }`,
         "if [ -d /opt/openvscode-server ] || [ -d /root/.openvscode-server ]; then",
         "  kill_prefix '/opt/openvscode-server/'",
         "  sleep 0.5",
@@ -559,9 +550,9 @@ export class DevSandbox extends DurableObject<Env> {
         `export AI_PROXY_HOSTNAME="${this.aiProxyHostname}"`,
         `export NODE_EXTRA_CA_CERTS="/etc/cloudflare/certs/cloudflare-containers-ca.crt"`,
         `export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"`,
+        `unset VSCODE_PROXY_URI`,
         ...(codeHost
           ? [
-              `export VSCODE_PROXY_URI="${vscodeProxyUri}"`,
               `export AGY_ALLOWED_DOMAINS="${agyAllowedDomains}"`,
             ]
           : []),
@@ -571,9 +562,10 @@ export class DevSandbox extends DurableObject<Env> {
         `state_db="${CODE_USER_DATA_DIR}/User/globalStorage/state.vscdb"`,
         `state_needs_fix="$(python3 -c 'import json, os, sqlite3, sys; p = sys.argv[1];\nif not os.path.exists(p): print("1"); raise SystemExit(0)\ntry:\n  con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)\n  row = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("builtinChatExtensionEnablementMigration",)).fetchone()\n  mig = row[0].decode() if isinstance(row[0], bytes) else str(row[0]) if row else ""\n  drow = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("extensionsIdentifiers/disabled",)).fetchone()\n  con.close()\n  if mig != "true": print("1"); raise SystemExit(0)\n  if drow:\n    raw = drow[0].decode() if isinstance(drow[0], bytes) else str(drow[0])\n    arr = json.loads(raw)\n    if isinstance(arr, list) and any(isinstance(x, dict) and str(x.get("id", "")).lower() == "github.copilot-chat" for x in arr): print("1"); raise SystemExit(0)\n  print("0")\nexcept Exception:\n  print("1")' "$state_db")"`,
         'code_env_needs_restart=0',
+        `if check_port && code_has_env_prefix "VSCODE_PROXY_URI="; then code_env_needs_restart=1; fi`,
         ...(codeHost
           ? [
-              `if check_port && ( ! code_has_env "VSCODE_PROXY_URI=${vscodeProxyUri}" || ! code_has_env "AGY_ALLOWED_DOMAINS=${agyAllowedDomains}" ); then code_env_needs_restart=1; fi`,
+              `if check_port && ! code_has_env "AGY_ALLOWED_DOMAINS=${agyAllowedDomains}"; then code_env_needs_restart=1; fi`,
             ]
           : []),
         'if check_port && ( [ "$ext_changed" = "1" ] || [ "$settings_changed" = "1" ] || [ "$state_needs_fix" = "1" ] || [ "$ca_changed" = "1" ] || [ "$code_env_needs_restart" = "1" ] || ! code_has_flag "--disable-workspace-trust" ); then',
@@ -787,13 +779,6 @@ export class DevSandbox extends DurableObject<Env> {
         return json({ error: err instanceof Error ? err.message : String(err) }, 500);
       }
     }
-    if (surface === "code-port") {
-      try {
-        return await this.proxyCodePort(request);
-      } catch (err) {
-        return json({ error: err instanceof Error ? err.message : String(err) }, 500);
-      }
-    }
 
     const { pathname } = new URL(request.url);
     try {
@@ -837,35 +822,6 @@ export class DevSandbox extends DurableObject<Env> {
       this.codeEnsured = false;
       throw err;
     }
-  }
-
-  private async proxyCodePort(request: Request): Promise<Response> {
-    const port = parseProxyPort(request.headers.get("X-Sandbox-Port"));
-    if (port === null) {
-      return json({ error: "invalid port" }, 400);
-    }
-    const running = this.ctx.container?.running ?? false;
-    const s = await this.state();
-    const blocked = wakeBlockReason(running, Boolean(s.parked), request.headers.get("X-Sandbox-May-Start"));
-    if (blocked) {
-      return json(
-        {
-          state: blocked,
-          ...(blocked === "parked" ? { reason: s.parkedReason ?? "idle" } : {}),
-        },
-        503,
-      );
-    }
-    if (!running || !s.codeRunning) {
-      return json({ state: "stopped" }, 503);
-    }
-    const upstreamUrl = new URL(request.url);
-    if (upstreamUrl.protocol === "https:") {
-      upstreamUrl.protocol = "http:";
-    }
-    const path = upstreamUrl.pathname.startsWith("/") ? upstreamUrl.pathname : `/${upstreamUrl.pathname}`;
-    upstreamUrl.pathname = `/proxy/${port}${path}`;
-    return await this.container.getTcpPort(CODE_PORT).fetch(new Request(upstreamUrl.toString(), request));
   }
 
   private async codeActivity(request: Request): Promise<Response> {
