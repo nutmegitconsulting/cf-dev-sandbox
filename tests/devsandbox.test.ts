@@ -711,3 +711,55 @@ describe("code-server tarball integrity in Dockerfile", () => {
     expect(dockerfile).not.toMatch(/curl[\s\S]{0,300}\|\s*tar/);
   });
 });
+
+describe("path-based proxy env and X-AF-User-Label", () => {
+  it("AiProxyGateway stamps X-AF-User-Label from props.email and strips container-supplied value", async () => {
+    let forwardedHeaders: Headers | undefined;
+    const gw = new AiProxyGateway(
+      { props: { sub: "af-u1", email: "alice@example.com" } } as unknown as ExecutionContext<{ sub: string; email?: string }>,
+      {
+        AI_PROXY: {
+          fetch: vi.fn(async (req: Request) => {
+            forwardedHeaders = new Headers(req.headers);
+            return new Response("ok", { status: 200 });
+          }),
+        } as unknown as Fetcher,
+      } as never,
+    );
+
+    const res = await gw.fetch(
+      new Request("https://cf-aig-proxy.dev/v1/models", {
+        headers: { "X-AF-User": "spoof", "X-AF-User-Label": "spoof@evil.test" },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(forwardedHeaders!.get("X-AF-User")).toBe("af-u1");
+    expect(forwardedHeaders!.get("X-AF-User-Label")).toBe("alice@example.com");
+    expect(forwardedHeaders!.get("X-AF-Surface")).toBe("vscode");
+  });
+
+  it("persists X-Sandbox-User-Email, unsets VSCODE_PROXY_URI, and exports AGY_ALLOWED_DOMAINS in ensureCodeServer()", async () => {
+    const fake = fakeSandbox({ running: true, withAiProxy: true });
+    await fake.sandbox.fetch(
+      new Request("https://code-dev.hermes-test.app/?folder=/workspace", {
+        headers: {
+          "X-Sandbox-Key": "af-u1",
+          "X-Sandbox-User-Email": "Alice@Example.com",
+          "X-Sandbox-Code-Hostname": "code-dev.hermes-test.app",
+          "X-Sandbox-Surface": "code",
+          "X-Sandbox-May-Start": "1",
+        },
+      }),
+    );
+    expect(fake.storageMap.get("userEmail")).toBe("alice@example.com");
+    expect(fake.storageMap.get("codeHostname")).toBe("code-dev.hermes-test.app");
+
+    const calls = fake.container.exec.mock.calls.map((c: unknown[]) => (c[0] as string[]).join(" "));
+    const codeStartScript = calls.find((cmd: string) => cmd.includes("/opt/code-server/bin/code-server")) ?? "";
+    expect(codeStartScript).toContain("unset VSCODE_PROXY_URI");
+    expect(codeStartScript).not.toContain("export VSCODE_PROXY_URI");
+    expect(codeStartScript).toContain('code_has_env_prefix "VSCODE_PROXY_URI="');
+    expect(codeStartScript).toContain('export AGY_ALLOWED_DOMAINS="code-dev.hermes-test.app"');
+    expect(codeStartScript).toContain("code_has_env");
+  });
+});
