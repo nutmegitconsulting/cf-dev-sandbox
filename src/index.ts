@@ -19,7 +19,7 @@
  * is a service binding, and the binding owner decides the key. With SANDBOX_TOKEN set, every request
  * must also carry it as a bearer token, for deployments that add a route.
  */
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import {
   CHECK_INTERVAL_MS,
   CHECKPOINT_INTERVAL_MS,
@@ -33,14 +33,24 @@ import {
   PTY_ACTIVITY_WRITE_MS,
   PTY_DEFAULT_CWD,
   clampTimeout,
+  codeIdleLimitMs,
   decodeCapped,
   keepaliveDue,
+  leaseView,
+  nextLease,
+  parseLeaseHours,
   ptyControl,
   ptyCwd,
   ptySize,
   sameSecret,
   validKey,
+  wakeBlockReason,
 } from "./schedule";
+import {
+  TTL_EXT_JS_B64,
+  TTL_EXT_PACKAGE_JSON_B64,
+  TTL_EXT_VERSION,
+} from "./ttl-extension";
 
 export interface Env {
   DEV_SANDBOX: DurableObjectNamespace<DevSandbox>;
@@ -52,6 +62,12 @@ export interface Env {
   SANDBOX_INSTANCE?: string;
   /** Optional Workers VPC Service binding for a private inference endpoint. */
   LOCAL_INFERENCE?: Fetcher;
+  /** Optional Service binding to cf-ai-proxy for curated AI Gateway access. */
+  AI_PROXY?: Fetcher;
+  /** Intercepted HTTPS hostname for AI_PROXY (default cf-aig-proxy.dev). */
+  AI_PROXY_HOSTNAME?: string;
+  /** Optional idle timeout in minutes when VS Code is active (default 20). */
+  CODE_IDLE_MINUTES?: string;
 }
 
 /**
@@ -60,6 +76,90 @@ export interface Env {
  * binding, which carries the real host/port.
  */
 const LOCAL_INFERENCE_INTERNAL_HOST = "local-inference.internal";
+const DEFAULT_AI_PROXY_HOSTNAME = "cf-aig-proxy.dev";
+const SANDBOX_CTL_INTERNAL_HOST = "sandbox-ctl.internal";
+const CODE_PORT = 3000;
+const CODE_SERVER_VERSION = "4.151.0";
+const CODE_SERVER_TARBALL_URL = `https://github.com/coder/code-server/releases/download/v${CODE_SERVER_VERSION}/code-server-${CODE_SERVER_VERSION}-linux-amd64.tar.gz`;
+export const CODE_SERVER_TARBALL_SHA256 = "91df6a8166151ff511b353a9e6b55eb07ac510c72f22d1ec2b6283e97a3bdd1a";
+const CODE_USER_DATA_DIR = "/root/.local/share/code-server";
+const CODE_EXTENSIONS_DIR = "/root/.local/share/code-server/extensions";
+const ANTIGRAVITY_EXT_ID = "Google.google-antigravity";
+
+export interface AiProxyGatewayProps {
+  sub: string;
+}
+
+/**
+ * Outbound HTTP intercept gateway for `http://ai.internal/v1` from inside DevSandbox.
+ * Strips container-supplied auth/identity headers and stamps verified `X-AF-User` and `X-AF-Surface: vscode`.
+ */
+export class AiProxyGateway extends WorkerEntrypoint<Env, AiProxyGatewayProps> {
+  async fetch(request: Request): Promise<Response> {
+    const { pathname } = new URL(request.url);
+    if (!pathname.startsWith("/v1/")) {
+      return json({ error: "forbidden path" }, 403);
+    }
+    if (!this.env.AI_PROXY) {
+      return json({ error: "AI_PROXY is not bound" }, 503);
+    }
+    const headers = new Headers(request.headers);
+    for (const name of [...headers.keys()]) {
+      const lower = name.toLowerCase();
+      if (
+        lower === "authorization" ||
+        lower === "cookie" ||
+        lower.startsWith("x-af-") ||
+        lower.startsWith("cf-access-") ||
+        lower.startsWith("x-sandbox-")
+      ) {
+        headers.delete(name);
+      }
+    }
+    headers.set("X-AF-User", this.ctx.props.sub);
+    headers.set("X-AF-Surface", "vscode");
+    return this.env.AI_PROXY.fetch(new Request(request, { headers }));
+  }
+}
+
+export interface SandboxControlGatewayProps {
+  sandboxKey: string;
+}
+
+const SANDBOX_CTL_ROUTES = new Map<string, string>([
+  ["/__af/code/status", "/status"],
+  ["/__af/code/activity", "/code/activity"],
+  ["/__af/code/lease", "/code/lease"],
+  ["/__af/code/stop", "/code/stop"],
+  ["/__af/code/wake", "/code/wake"],
+]);
+
+/**
+ * Outbound HTTP intercept gateway for `http://sandbox-ctl.internal` from inside DevSandbox.
+ * Allows the in-container `af-sandbox-ttl` VS Code extension to reach this sandbox's DO
+ * control endpoints without Cloudflare Access cookies.
+ */
+export class SandboxControlGateway extends WorkerEntrypoint<Env, SandboxControlGatewayProps> {
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const mappedPath = SANDBOX_CTL_ROUTES.get(url.pathname);
+    if (!mappedPath) {
+      return json({ error: "not found" }, 404);
+    }
+    const targetUrl = new URL(url.toString());
+    targetUrl.pathname = mappedPath;
+    const headers = new Headers(request.headers);
+    headers.set("X-Sandbox-Key", this.ctx.props.sandboxKey);
+    return this.env.DEV_SANDBOX.getByName(this.ctx.props.sandboxKey).fetch(
+      new Request(targetUrl.toString(), {
+        method: request.method,
+        headers,
+        body: request.body,
+        ...(request.body ? { duplex: "half" } : {}),
+      } as RequestInit),
+    );
+  }
+}
 
 /** Durable Object storage. Times are epoch milliseconds. */
 interface State {
@@ -69,8 +169,20 @@ interface State {
   /** When the files on disk last matched the snapshot (saved, or restored). */
   savedAt?: number;
   lastActivity?: number;
+  lastCodeActivity?: number;
   /** Set while a keep-alive wake is running: stop at this time unless someone used it. */
   keepaliveUntil?: number;
+  /** Epoch ms when a manual keep-awake lease expires. */
+  leaseUntil?: number;
+  lastTapAt?: number;
+  /** True after an idle or user stop: background/WS requests cannot auto-wake. */
+  parked?: boolean;
+  /** Why the sandbox was parked (shown to the browser sleep screen). */
+  parkedReason?: "idle" | "user-stop";
+  /** True once code-server has been started in the current container instance. */
+  codeRunning?: boolean;
+  /** Sandbox key (from X-Sandbox-Key) used as X-AF-User for ai.internal. */
+  sandboxKey?: string;
 }
 
 const json = (body: unknown, status = 200) => Response.json(body, { status });
@@ -105,6 +217,10 @@ export class DevSandbox extends DurableObject<Env> {
   /** Open interactive shells. They live in memory only: a Durable Object restart closes them. */
   private ptys = new Set<PtySession>();
   private ptyActivityWritten = 0;
+  /** True once ensureCodeServer() has verified code-server & af-sandbox-ttl in this DO instance. */
+  private codeEnsured = false;
+  /** True while an idle or user-requested save+destroy sequence is in flight. */
+  private stopping = false;
 
   /** A command is in flight, or someone is typing in or reading from a shell. */
   private inUse(now = Date.now()): boolean {
@@ -127,6 +243,8 @@ export class DevSandbox extends DurableObject<Env> {
       void ctx.blockConcurrencyWhile(async () => {
         await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
         await this.registerLocalInferenceIntercept();
+        await this.registerAiProxyIntercept();
+        await this.registerSandboxControlIntercept();
       });
     }
   }
@@ -152,9 +270,91 @@ export class DevSandbox extends DurableObject<Env> {
     }
   }
 
+  private get aiProxyHostname(): string {
+    return (this.env.AI_PROXY_HOSTNAME || DEFAULT_AI_PROXY_HOSTNAME).trim() || DEFAULT_AI_PROXY_HOSTNAME;
+  }
+
+  /**
+   * Registers the HTTPS outbound intercept for `AI_PROXY_HOSTNAME` (default `cf-aig-proxy.dev`),
+   * routing through `AiProxyGateway` so `X-AF-User` and `X-AF-Surface: vscode` are stamped
+   * outside the container. Must be registered before `container.start()`. Fail-soft.
+   */
+  private async registerAiProxyIntercept(): Promise<void> {
+    if (!this.env.AI_PROXY) return;
+    const container = this.ctx.container;
+    if (!container || typeof container.interceptOutboundHttps !== "function") {
+      console.warn("[cf-dev-sandbox] container HTTPS intercept surface unavailable");
+      return;
+    }
+    try {
+      const s = await this.state();
+      const sub = s.sandboxKey || this.ctx.id?.name || null;
+      if (!validKey(sub)) {
+        console.warn("[cf-dev-sandbox] skipping ai proxy intercept: no valid sandbox identity");
+        return;
+      }
+      const exportsObj = (
+        this.ctx as unknown as {
+          exports?: { AiProxyGateway?: (opts: { props: AiProxyGatewayProps }) => Fetcher };
+        }
+      ).exports;
+      if (!exportsObj?.AiProxyGateway) {
+        console.warn("[cf-dev-sandbox] skipping ai proxy intercept: AiProxyGateway export unavailable");
+        return;
+      }
+      await container.interceptOutboundHttps(this.aiProxyHostname, exportsObj.AiProxyGateway({ props: { sub } }));
+    } catch (err) {
+      console.warn(`[cf-dev-sandbox] ai proxy intercept failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
+   * Registers the outbound intercept for `sandbox-ctl.internal`, routing `af-sandbox-ttl`
+   * extension requests back to this Durable Object's control endpoints. Fail-soft.
+   */
+  private async registerSandboxControlIntercept(): Promise<void> {
+    const container = this.ctx.container;
+    if (!container || typeof container.interceptOutboundHttp !== "function") {
+      return;
+    }
+    try {
+      const s = await this.state();
+      const sandboxKey = s.sandboxKey || this.ctx.id?.name || null;
+      if (!validKey(sandboxKey)) {
+        console.warn("[cf-dev-sandbox] skipping sandbox control intercept: no valid sandbox identity");
+        return;
+      }
+      const exportsObj = (
+        this.ctx as unknown as {
+          exports?: { SandboxControlGateway?: (opts: { props: SandboxControlGatewayProps }) => Fetcher };
+        }
+      ).exports;
+      if (!exportsObj?.SandboxControlGateway) return;
+      await container.interceptOutboundHttp(
+        SANDBOX_CTL_INTERNAL_HOST,
+        exportsObj.SandboxControlGateway({ props: { sandboxKey } }),
+      );
+    } catch (err) {
+      console.warn(
+        `[cf-dev-sandbox] sandbox control intercept failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   private async state(): Promise<State> {
-    const entries = await this.ctx.storage.get<number | string>([
-      "snapshotId", "snapshotAnchor", "savedAt", "lastActivity", "keepaliveUntil",
+    const entries = await this.ctx.storage.get<number | string | boolean>([
+      "snapshotId",
+      "snapshotAnchor",
+      "savedAt",
+      "lastActivity",
+      "lastCodeActivity",
+      "keepaliveUntil",
+      "leaseUntil",
+      "lastTapAt",
+      "parked",
+      "parkedReason",
+      "codeRunning",
+      "sandboxKey",
     ]);
     return Object.fromEntries(entries) as State;
   }
@@ -178,6 +378,37 @@ export class DevSandbox extends DurableObject<Env> {
     if (current === null || current > at) await this.ctx.storage.setAlarm(at);
   }
 
+  /**
+   * Refreshes the system CA trust store from Cloudflare's ephemeral outbound-HTTPS CA mount
+   * on every boot/restore (snapshots persist /usr/local/share/ca-certificates/). Works even on
+   * older snapshots that predate /usr/local/bin/trust-cf-ca.sh. Fail-soft.
+   */
+  private async trustCloudflareCa(): Promise<void> {
+    const container = this.ctx.container;
+    if (!container || typeof container.exec !== "function") return;
+    try {
+      const caScript = [
+        "if [ ! -f /usr/local/bin/trust-cf-ca.sh ]; then",
+        "  mkdir -p /usr/local/bin /usr/local/share/ca-certificates",
+        "  printf '#!/bin/sh\\nif [ -s /etc/cloudflare/certs/cloudflare-containers-ca.crt ]; then\\n  mkdir -p /usr/local/share/ca-certificates\\n  cp /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-container.crt\\n  update-ca-certificates >/dev/null 2>&1 || true\\nfi\\n' > /usr/local/bin/trust-cf-ca.sh",
+        "  chmod +x /usr/local/bin/trust-cf-ca.sh",
+        "fi",
+        "if [ ! -f /etc/profile.d/cf-ca.sh ]; then",
+        "  printf 'export NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt\\nexport SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\\n' > /etc/profile.d/cf-ca.sh",
+        "fi",
+        "if [ -s /etc/cloudflare/certs/cloudflare-containers-ca.crt ]; then",
+        "  mkdir -p /usr/local/share/ca-certificates",
+        "  cp /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-container.crt",
+        "  update-ca-certificates >/dev/null 2>&1 || true",
+        "fi",
+      ].join("\n");
+      const proc = await container.exec(["sh", "-c", caScript]);
+      await proc.output();
+    } catch (err) {
+      console.warn(`[cf-dev-sandbox] trust-cf-ca failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   // --- lifecycle ---------------------------------------------------------------------------------
   /** Start the instance from the snapshot, or from the image when there is none. */
   private async boot(): Promise<void> {
@@ -185,6 +416,10 @@ export class DevSandbox extends DurableObject<Env> {
     if (container.running) return;
     const { snapshotId } = await this.state();
     const now = Date.now();
+    // Register outbound intercepts (especially interceptOutboundHttps) BEFORE container.start().
+    await this.registerLocalInferenceIntercept();
+    await this.registerAiProxyIntercept();
+    await this.registerSandboxControlIntercept();
     container.start({
       ...(snapshotId ? { containerSnapshot: { id: snapshotId } } : { image: container.images.sandbox }),
       entrypoint: ["sleep", "infinity"],
@@ -192,23 +427,165 @@ export class DevSandbox extends DurableObject<Env> {
       instance: (this.env.SANDBOX_INSTANCE || "lite") as Instance,
     });
     // A restore resets the snapshot's 30 days. With no snapshot, nothing is on disk worth saving yet.
-    await this.ctx.storage.put(snapshotId ? { snapshotAnchor: now, savedAt: now } : { savedAt: now });
+    this.codeEnsured = false;
+    await this.ctx.storage.put(
+      snapshotId ? { snapshotAnchor: now, savedAt: now, codeRunning: false } : { savedAt: now, codeRunning: false },
+    );
     await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
-    await this.registerLocalInferenceIntercept();
+    await this.trustCloudflareCa();
   }
 
   private async ensureRunning(): Promise<Container> {
     await this.exclusive(async () => {
       await this.boot();
-      // Real use ends a keep-alive wake: the sandbox now follows the idle rules.
+      // Real use ends a keep-alive wake and clears parked: the sandbox now follows the idle rules.
       await this.ctx.storage.delete("keepaliveUntil");
+      await this.ctx.storage.delete("parked");
+      await this.ctx.storage.delete("parkedReason");
       await this.container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
     });
     await this.alarmBy(Date.now() + CHECK_INTERVAL_MS);
     return this.container;
   }
 
+  /**
+   * Lazy-starts coder/code-server on port 3000, serialized via exclusive().
+   * Includes a one-time zero-data-loss in-place upgrade for older snapshots that
+   * predate /opt/code-server (removing legacy openvscode-server files without touching /workspace).
+   */
+  private async ensureCodeServer(): Promise<Container> {
+    await this.exclusive(async () => {
+      await this.boot();
+      await this.ctx.storage.delete("keepaliveUntil");
+      await this.ctx.storage.delete("parked");
+      await this.ctx.storage.delete("parkedReason");
+      await this.container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+
+      const script = [
+        "set -euo pipefail",
+        // Kill processes referencing a prefix without ever matching this `bash -lc` script itself.
+        `kill_prefix() { node -e 'const fs=require("fs"),prefix=process.argv[1],skip=new Set([String(process.pid),String(process.ppid)]);for(const e of fs.readdirSync("/proc")){if(!/^\\d+$/.test(e)||skip.has(e))continue;try{const a=fs.readFileSync("/proc/"+e+"/cmdline","utf8").split("\\0").filter(Boolean);if(!a.length||a.includes("-c")||a.includes("-lc")||a.includes("-e"))continue;if(a.some((s)=>s.startsWith(prefix))){try{process.kill(Number(e),"SIGTERM")}catch{}}}catch{}}' "$1"; }`,
+        `code_has_flag() { node -e 'const fs=require("fs"),prefix=process.argv[1],flag=process.argv[2],skip=new Set([String(process.pid),String(process.ppid)]);let ok=false;for(const e of fs.readdirSync("/proc")){if(!/^\\d+$/.test(e)||skip.has(e))continue;try{const a=fs.readFileSync("/proc/"+e+"/cmdline","utf8").split("\\0").filter(Boolean);if(!a.length||a.includes("-c")||a.includes("-lc")||a.includes("-e"))continue;if(a.some((s)=>s.startsWith(prefix))&&a.includes(flag)){ok=true;break}}catch{}}process.exit(ok?0:1)' "/opt/code-server/" "$1"; }`,
+        "if [ -d /opt/openvscode-server ] || [ -d /root/.openvscode-server ]; then",
+        "  kill_prefix '/opt/openvscode-server/'",
+        "  sleep 0.5",
+        "  rm -rf /opt/openvscode-server /root/.openvscode-server",
+        "fi",
+        `cs_ver="${CODE_SERVER_VERSION}"`,
+        `installed_ver="$(cat /opt/code-server/.af-version 2>/dev/null || true)"`,
+        'if [ ! -x /opt/code-server/bin/code-server ] || [ "$installed_ver" != "$cs_ver" ]; then',
+        "  kill_prefix '/opt/code-server/'",
+        "  rm -rf /opt/code-server",
+        `  mkdir -p /opt/code-server "${CODE_USER_DATA_DIR}/User" "${CODE_USER_DATA_DIR}/Machine" "${CODE_EXTENSIONS_DIR}"`,
+        `  (trap 'rm -f /tmp/code-server.tar.gz' EXIT; curl -fsSL -o /tmp/code-server.tar.gz "${CODE_SERVER_TARBALL_URL}" && printf '%s  /tmp/code-server.tar.gz\\n' "${CODE_SERVER_TARBALL_SHA256}" | sha256sum -c - && tar -xzf /tmp/code-server.tar.gz -C /opt/code-server --strip-components=1)`,
+        "  test -x /opt/code-server/bin/code-server",
+        '  printf \'%s\\n\' "$cs_ver" > /opt/code-server/.af-version',
+        "  if [ ! -f /etc/profile.d/ai-proxy.sh ]; then",
+        `    printf 'export OPENAI_BASE_URL=https://${this.aiProxyHostname}/v1\\nexport OPENAI_API_KEY=sandbox-proxy\\n' > /etc/profile.d/ai-proxy.sh`,
+        "  fi",
+        "fi",
+        `mkdir -p "${CODE_USER_DATA_DIR}/User" "${CODE_USER_DATA_DIR}/Machine" "${CODE_EXTENSIONS_DIR}"`,
+        `settings_changed="$(node -e 'const fs=require("fs");const defs={"workbench.colorTheme":"Default Dark Modern","security.workspace.trust.enabled":false,"chat.editor.preferCopilotHarness":false,"chat.defaultToCopilotHarness":false,"chat.editor.localAgent.enabled":true,"chat.byokUtilityModelDefault":"mainAgent","search.exclude":{"**/.secrets/**":true,"**/node_modules/**":true},"files.watcherExclude":{"**/.secrets/**":true,"**/node_modules/**":true}};let any=false;for(const p of ["${CODE_USER_DATA_DIR}/User/settings.json","${CODE_USER_DATA_DIR}/Machine/settings.json"]){let s={};try{s=JSON.parse(fs.readFileSync(p,"utf8"))}catch{}let changed=false;for(const [k,v] of Object.entries(defs)){if(s[k]===undefined){s[k]=v;changed=true}}if(changed){fs.writeFileSync(p,JSON.stringify(s,null,2)+"\\n");any=true}}console.log(any?"1":"0")')"`,
+        `if ! ls -d "${CODE_EXTENSIONS_DIR}"/google.google-antigravity-* >/dev/null 2>&1; then`,
+        `  /opt/code-server/bin/code-server --user-data-dir "${CODE_USER_DATA_DIR}" --extensions-dir "${CODE_EXTENSIONS_DIR}" --install-extension "${ANTIGRAVITY_EXT_ID}" || true`,
+        "fi",
+        'ext_dir="/opt/code-server/lib/vscode/extensions/af-sandbox-ttl"',
+        `ext_ver="${TTL_EXT_VERSION}"`,
+        "ext_changed=0",
+        'if [ "$(cat "$ext_dir/.af-version" 2>/dev/null || true)" != "$ext_ver" ] || [ ! -f "$ext_dir/extension.js" ] || [ ! -f "$ext_dir/package.json" ]; then',
+        '  mkdir -p "$ext_dir"',
+        `  printf '%s' '${TTL_EXT_PACKAGE_JSON_B64}' | base64 -d > "$ext_dir/package.json"`,
+        `  printf '%s' '${TTL_EXT_JS_B64}' | base64 -d > "$ext_dir/extension.js"`,
+        '  printf \'%s\\n\' "$ext_ver" > "$ext_dir/.af-version"',
+        "  ext_changed=1",
+        "fi",
+        "ca_changed=0",
+        "if [ ! -f /usr/local/bin/trust-cf-ca.sh ]; then",
+        "  mkdir -p /usr/local/bin /usr/local/share/ca-certificates",
+        "  printf '#!/bin/sh\\nif [ -s /etc/cloudflare/certs/cloudflare-containers-ca.crt ]; then\\n  mkdir -p /usr/local/share/ca-certificates\\n  cp /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-container.crt\\n  update-ca-certificates >/dev/null 2>&1 || true\\nfi\\n' > /usr/local/bin/trust-cf-ca.sh",
+        "  chmod +x /usr/local/bin/trust-cf-ca.sh",
+        "fi",
+        "if [ ! -f /etc/profile.d/cf-ca.sh ]; then",
+        "  printf 'export NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt\\nexport SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\\n' > /etc/profile.d/cf-ca.sh",
+        "fi",
+        "if [ -s /etc/cloudflare/certs/cloudflare-containers-ca.crt ]; then",
+        "  mkdir -p /usr/local/share/ca-certificates",
+        '  ca_line="$(sed -n \'2p\' /etc/cloudflare/certs/cloudflare-containers-ca.crt || true)"',
+        '  if [ ! -f /usr/local/share/ca-certificates/cloudflare-container.crt ] || ! cmp -s /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-container.crt || ( [ -n "$ca_line" ] && ! grep -Fq "$ca_line" /etc/ssl/certs/ca-certificates.crt 2>/dev/null ); then',
+        "    cp /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-container.crt",
+        "    update-ca-certificates >/dev/null 2>&1 || true",
+        "    ca_changed=1",
+        "  fi",
+        "fi",
+        `export AF_SANDBOX_RELAY_URL="http://${SANDBOX_CTL_INTERNAL_HOST}"`,
+        `export AF_CODE_USER_DATA_DIR="${CODE_USER_DATA_DIR}"`,
+        `export AI_PROXY_HOSTNAME="${this.aiProxyHostname}"`,
+        `export NODE_EXTRA_CA_CERTS="/etc/cloudflare/certs/cloudflare-containers-ca.crt"`,
+        `export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"`,
+        `node -e 'require("/opt/code-server/lib/vscode/extensions/af-sandbox-ttl/extension.js").syncAiModels().catch(()=>{})' || true`,
+        `check_port() { node -e "require('net').connect(${CODE_PORT},'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))" 2>/dev/null; }`,
+        `mkdir -p "${CODE_USER_DATA_DIR}/User/globalStorage"`,
+        `state_db="${CODE_USER_DATA_DIR}/User/globalStorage/state.vscdb"`,
+        `state_needs_fix="$(python3 -c 'import json, os, sqlite3, sys; p = sys.argv[1];\nif not os.path.exists(p): print("1"); raise SystemExit(0)\ntry:\n  con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)\n  row = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("builtinChatExtensionEnablementMigration",)).fetchone()\n  mig = row[0].decode() if isinstance(row[0], bytes) else str(row[0]) if row else ""\n  drow = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("extensionsIdentifiers/disabled",)).fetchone()\n  con.close()\n  if mig != "true": print("1"); raise SystemExit(0)\n  if drow:\n    raw = drow[0].decode() if isinstance(drow[0], bytes) else str(drow[0])\n    arr = json.loads(raw)\n    if isinstance(arr, list) and any(isinstance(x, dict) and str(x.get("id", "")).lower() == "github.copilot-chat" for x in arr): print("1"); raise SystemExit(0)\n  print("0")\nexcept Exception:\n  print("1")' "$state_db")"`,
+        'if check_port && ( [ "$ext_changed" = "1" ] || [ "$settings_changed" = "1" ] || [ "$state_needs_fix" = "1" ] || [ "$ca_changed" = "1" ] || ! code_has_flag "--disable-workspace-trust" ); then',
+        "  kill_prefix '/opt/code-server/'",
+        "  for i in $(seq 1 20); do",
+        "    if ! check_port; then break; fi",
+        "    sleep 0.25",
+        "  done",
+        "fi",
+        'if [ "$state_needs_fix" = "1" ]; then',
+        `  python3 -c 'import json, sqlite3, sys; p = sys.argv[1]; con = sqlite3.connect(p); con.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)"); con.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", ("builtinChatExtensionEnablementMigration", "true")); drow = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("extensionsIdentifiers/disabled",)).fetchone();\nif drow:\n  raw = drow[0].decode() if isinstance(drow[0], bytes) else str(drow[0])\n  try:\n    arr = json.loads(raw)\n    if isinstance(arr, list):\n      filtered = [x for x in arr if not (isinstance(x, dict) and str(x.get("id", "")).lower() == "github.copilot-chat")]\n      if len(filtered) != len(arr):\n        con.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", ("extensionsIdentifiers/disabled", json.dumps(filtered, separators=(",", ":"))))\n  except Exception:\n    pass\ncon.commit(); con.close()' "$state_db"`,
+        "fi",
+        "if ! check_port; then",
+        // Intentional tradeoff under Cloudflare Container isolation (workers_dev: false, preview_urls: false,
+        // no public routes): --bind-addr 0.0.0.0:3000 is required by getTcpPort(3000), --auth none relies on
+        // service-binding-only access, and --disable-workspace-trust lets af-sandbox-ttl and chat extensions
+        // run in this isolated single-user container (see commit 0902a08).
+        `  nohup /opt/code-server/bin/code-server --bind-addr 0.0.0.0:${CODE_PORT} --auth none --disable-telemetry --disable-update-check --disable-workspace-trust --user-data-dir "${CODE_USER_DATA_DIR}" --extensions-dir "${CODE_EXTENSIONS_DIR}" /workspace >/tmp/code-server.log 2>&1 &`,
+        "  for i in $(seq 1 120); do",
+        "    if check_port; then exit 0; fi",
+        "    sleep 0.25",
+        "  done",
+        "  echo 'code-server failed to listen on port 3000' >&2",
+        "  tail -n 40 /tmp/code-server.log >&2 || true",
+        "  exit 1",
+        "fi",
+      ].join("\n");
+
+      const proc = await this.container.exec(["bash", "-lc", script]);
+      const output = await proc.output();
+      if (output.exitCode !== 0) {
+        const errText = new TextDecoder().decode(output.stderr).trim();
+        throw new Error(`failed to start code-server: ${errText || `exit ${output.exitCode}`}`);
+      }
+
+      const now = Date.now();
+      const s = await this.state();
+      this.codeEnsured = true;
+      await this.ctx.storage.put({
+        codeRunning: true,
+        ...(s.lastActivity ? {} : { lastActivity: now }),
+        ...(s.lastCodeActivity ? {} : { lastCodeActivity: now }),
+      });
+    });
+    await this.alarmBy(Date.now() + CHECK_INTERVAL_MS);
+    return this.container;
+  }
+
   private async save(): Promise<void> {
+    if (typeof this.container.exec === "function") {
+      try {
+        const stopProc = await this.container.exec([
+          "sh",
+          "-c",
+          'if [ -S /var/run/docker.sock ]; then ids=$(/usr/bin/docker ps -q 2>/dev/null); [ -n "$ids" ] && /usr/bin/docker stop -t 5 $ids >/dev/null 2>&1 || true; fi',
+        ]);
+        await stopProc.output();
+      } catch {
+        // Best-effort: inner Docker may not be running.
+      }
+    }
     const startedAt = Date.now();
     const snapshot = await this.container.snapshotContainer({ name: "dev-sandbox" });
     await this.ctx.storage.put({ snapshotId: snapshot.id, snapshotAnchor: startedAt, savedAt: startedAt });
@@ -255,29 +632,70 @@ export class DevSandbox extends DurableObject<Env> {
       }
 
       const lastActivity = s.lastActivity ?? 0;
+      const lastCodeActivity = s.lastCodeActivity ?? 0;
+      const activityAt = s.codeRunning ? Math.max(lastCodeActivity, lastActivity) : lastActivity;
       const savedAt = s.savedAt ?? 0;
-      const changed = lastActivity > savedAt;
-      const idle = !this.inUse(now) && now - lastActivity > IDLE_LIMIT_MS;
+      const changed = activityAt > savedAt;
       const checkpoint = !this.inUse(now) && changed && now - savedAt > CHECKPOINT_INTERVAL_MS;
 
-      if ((idle && changed) || checkpoint) {
-        try {
-          await this.save();
-        } catch (err) {
-          // Keep the instance and try again at the next check.
-          console.error(JSON.stringify({ event: "save.failed", error: String(err) }));
-          await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
-          await this.ctx.storage.setAlarm(now + CHECK_INTERVAL_MS);
+      // Active manual keep-awake lease holds off idle sleep (no hard session cap).
+      if (s.leaseUntil && now < s.leaseUntil) {
+        if (checkpoint) {
+          try {
+            await this.save();
+          } catch (err) {
+            console.error(JSON.stringify({ event: "save.failed", error: String(err) }));
+          }
+        }
+        await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+        await this.ctx.storage.setAlarm(Math.min(s.leaseUntil, now + CHECK_INTERVAL_MS));
+        return;
+      }
+
+      if (s.leaseUntil && now >= s.leaseUntil) {
+        await this.ctx.storage.delete("leaseUntil");
+      }
+
+      const idleLimit = s.codeRunning ? codeIdleLimitMs(this.env.CODE_IDLE_MINUTES) : IDLE_LIMIT_MS;
+      const idle = !this.inUse(now) && now - activityAt > idleLimit;
+
+      if (idle) this.stopping = true;
+      try {
+        if ((idle && changed) || checkpoint) {
+          try {
+            await this.save();
+          } catch (err) {
+            // Keep the instance and try again at the next check.
+            console.error(JSON.stringify({ event: "save.failed", error: String(err) }));
+            await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+            await this.ctx.storage.setAlarm(now + CHECK_INTERVAL_MS);
+            return;
+          }
+        }
+        // A command or code activity that arrived during the save keeps the instance running.
+        const latestActivity = await this.ctx.storage.get<number>("lastActivity");
+        const latestCodeActivity = await this.ctx.storage.get<number>("lastCodeActivity");
+        const usedDuringSave =
+          this.inUse() || latestActivity !== s.lastActivity || latestCodeActivity !== s.lastCodeActivity;
+        if (idle && !usedDuringSave) {
+          this.closePtys("the sandbox stopped after inactivity");
+          await container.destroy("idle");
+          this.codeEnsured = false;
+          await this.ctx.storage.put({ parked: true, parkedReason: "idle", codeRunning: false });
+          await this.ctx.storage.delete("leaseUntil");
+          console.log(
+            JSON.stringify({
+              event: "idle.stop",
+              codeRunning: Boolean(s.codeRunning),
+              idleMs: now - activityAt,
+              idleLimit,
+            }),
+          );
+          await this.scheduleKeepalive();
           return;
         }
-      }
-      // A command that arrived during the save keeps the instance running.
-      const usedDuringSave = this.inUse() || (await this.ctx.storage.get<number>("lastActivity")) !== s.lastActivity;
-      if (idle && !usedDuringSave) {
-        this.closePtys("the sandbox stopped after 10 minutes with no activity");
-        await container.destroy("idle");
-        await this.scheduleKeepalive();
-        return;
+      } finally {
+        if (idle) this.stopping = false;
       }
       await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
       await this.ctx.storage.setAlarm(now + CHECK_INTERVAL_MS);
@@ -286,6 +704,20 @@ export class DevSandbox extends DurableObject<Env> {
 
   // --- endpoints ---------------------------------------------------------------------------------
   async fetch(request: Request): Promise<Response> {
+    const key = request.headers.get("X-Sandbox-Key");
+    if (key) {
+      const existing = await this.ctx.storage.get<string>("sandboxKey");
+      if (existing !== key) await this.ctx.storage.put("sandboxKey", key);
+    }
+
+    if (request.headers.get("X-Sandbox-Surface") === "code") {
+      try {
+        return await this.proxyCode(request);
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
+
     const { pathname } = new URL(request.url);
     try {
       if (pathname === "/exec" && request.method === "POST") return await this.exec(request);
@@ -293,10 +725,143 @@ export class DevSandbox extends DurableObject<Env> {
       if (pathname === "/status" && request.method === "GET") return await this.status();
       if (pathname === "/reset" && request.method === "POST") return await this.reset();
       if (pathname === "/pty" && request.method === "GET") return await this.pty(request);
+      if (pathname === "/code/activity" && request.method === "POST") return await this.codeActivity(request);
+      if (pathname === "/code/lease" && request.method === "GET") return await this.codeGetLease();
+      if (pathname === "/code/lease" && request.method === "POST") return await this.codeSetLease(request);
+      if (pathname === "/code/stop" && request.method === "POST") return await this.codeStop();
+      if (pathname === "/code/wake" && request.method === "POST") return await this.codeWake();
       return json({ error: "not found" }, 404);
     } catch (err) {
       return json({ error: err instanceof Error ? err.message : String(err) }, 500);
     }
+  }
+
+  private async proxyCode(request: Request): Promise<Response> {
+    const running = this.ctx.container?.running ?? false;
+    const s = await this.state();
+    const blocked = wakeBlockReason(running, Boolean(s.parked), request.headers.get("X-Sandbox-May-Start"));
+    if (blocked) {
+      return json(
+        {
+          state: blocked,
+          ...(blocked === "parked" ? { reason: s.parkedReason ?? "idle" } : {}),
+        },
+        503,
+      );
+    }
+    const container = running && s.codeRunning && this.codeEnsured ? this.container : await this.ensureCodeServer();
+    const upstreamUrl = new URL(request.url);
+    if (upstreamUrl.protocol === "https:") {
+      upstreamUrl.protocol = "http:";
+    }
+    try {
+      return await container.getTcpPort(CODE_PORT).fetch(new Request(upstreamUrl.toString(), request));
+    } catch (err) {
+      this.codeEnsured = false;
+      throw err;
+    }
+  }
+
+  private async codeActivity(request: Request): Promise<Response> {
+    const now = Date.now();
+    let activityAt = now;
+    try {
+      const text = await request.text();
+      if (text.trim()) {
+        const body = JSON.parse(text) as { at?: unknown };
+        if (typeof body?.at === "number" && Number.isFinite(body.at)) {
+          activityAt = Math.min(now, Math.max(now - 120_000, Math.floor(body.at)));
+        }
+      }
+    } catch {
+      // Fail-soft: empty or non-JSON bodies default to current time.
+    }
+    const s = await this.state();
+    const nextActivity = Math.max(s.lastActivity ?? 0, activityAt);
+    const nextCodeActivity = Math.max(s.lastCodeActivity ?? 0, activityAt);
+    await this.ctx.storage.put({ lastActivity: nextActivity, lastCodeActivity: nextCodeActivity });
+    await this.alarmBy(now + CHECK_INTERVAL_MS);
+    return json({ ok: true, last_activity: activityAt });
+  }
+
+  private currentLeaseView(s: State, now = Date.now()) {
+    const codeActive = Boolean(this.ctx.container?.running && s.codeRunning);
+    const idleLimit = codeActive ? codeIdleLimitMs(this.env.CODE_IDLE_MINUTES) : IDLE_LIMIT_MS;
+    const idleAnchor = codeActive
+      ? Math.max(s.lastCodeActivity ?? 0, s.lastActivity ?? 0)
+      : (s.lastActivity ?? 0);
+    return leaseView({ leaseUntil: s.leaseUntil, lastTapAt: s.lastTapAt }, idleAnchor, idleLimit, now);
+  }
+
+  private async codeGetLease(): Promise<Response> {
+    const s = await this.state();
+    return json({
+      lease: this.currentLeaseView(s),
+      code_running: Boolean(this.ctx.container?.running && s.codeRunning),
+      parked: Boolean(s.parked),
+    });
+  }
+
+  private async codeSetLease(request: Request): Promise<Response> {
+    let body: { hours?: unknown };
+    try {
+      body = await request.json();
+    } catch {
+      return json({ error: "body must be JSON" }, 400);
+    }
+    const hours = parseLeaseHours(body.hours);
+    if (hours === null) {
+      return json({ error: "hours must be an integer between 1 and 10" }, 400);
+    }
+    const now = Date.now();
+    const lease = nextLease(hours, now);
+    await this.ctx.storage.put({
+      leaseUntil: lease.leaseUntil,
+      lastTapAt: lease.lastTapAt,
+      lastActivity: now,
+      lastCodeActivity: now,
+    });
+    await this.alarmBy(now + CHECK_INTERVAL_MS);
+    const s = await this.state();
+    return json({ ok: true, lease: this.currentLeaseView(s, now) });
+  }
+
+  private async codeStop(): Promise<Response> {
+    if (this.busy > 0) return json({ error: "a command is running" }, 409);
+    await this.exclusive(async () => {
+      this.stopping = true;
+      try {
+        if (this.container.running) {
+          await this.save();
+          this.closePtys("the sandbox was stopped");
+          await this.container.destroy("user-stop");
+        }
+        this.codeEnsured = false;
+        await this.ctx.storage.put({ parked: true, parkedReason: "user-stop", codeRunning: false });
+        await this.ctx.storage.delete("leaseUntil");
+        await this.ctx.storage.delete("keepaliveUntil");
+        await this.scheduleKeepalive();
+      } finally {
+        this.stopping = false;
+      }
+    });
+    return json({ ok: true, parked: true });
+  }
+
+  private async codeWake(): Promise<Response> {
+    const now = Date.now();
+    await this.ctx.storage.delete("parked");
+    await this.ctx.storage.delete("parkedReason");
+    await this.ensureCodeServer();
+    await this.ctx.storage.put({ lastActivity: now, lastCodeActivity: now });
+    const s = await this.state();
+    return json({
+      ok: true,
+      running: this.ctx.container?.running ?? false,
+      code_running: Boolean(s.codeRunning),
+      parked: false,
+      lease: this.currentLeaseView(s, now),
+    });
   }
 
   private async exec(request: Request): Promise<Response> {
@@ -460,13 +1025,22 @@ export class DevSandbox extends DurableObject<Env> {
 
   private async status(): Promise<Response> {
     const s = await this.state();
+    const running = this.ctx.container?.running ?? false;
     return json({
-      running: this.ctx.container?.running ?? false,
+      running,
+      code_running: Boolean(running && s.codeRunning),
+      parked: Boolean(s.parked),
+      parked_reason: s.parked ? (s.parkedReason ?? "idle") : null,
+      lease: this.currentLeaseView(s),
       snapshot: Boolean(s.snapshotId),
       snapshot_anchor: s.snapshotAnchor ?? null,
       keepalive_due: s.snapshotAnchor ? keepaliveDue(s.snapshotAnchor) : null,
       keepalive_until: s.keepaliveUntil ?? null,
       last_activity: s.lastActivity ?? null,
+      last_code_activity: s.lastCodeActivity ?? null,
+      busy: this.busy > 0,
+      stopping: this.stopping,
+      idle_limit_ms: running && s.codeRunning ? codeIdleLimitMs(this.env.CODE_IDLE_MINUTES) : IDLE_LIMIT_MS,
       saved_at: s.savedAt ?? null,
       next_alarm: await this.ctx.storage.getAlarm(),
       shells: this.ptys.size,
@@ -479,6 +1053,7 @@ export class DevSandbox extends DurableObject<Env> {
     await this.exclusive(async () => {
       this.closePtys("the sandbox was reset");
       if (this.container.running) await this.container.destroy("reset");
+      this.codeEnsured = false;
       await this.ctx.storage.deleteAll();
       await this.ctx.storage.deleteAlarm();
     });
