@@ -73,6 +73,7 @@ jobs:
           AF_LOCAL_INFERENCE_SERVICE_ID: ${{ secrets.AF_LOCAL_INFERENCE_SERVICE_ID }}
           AF_AI_PROXY_WORKER: ${{ secrets.AF_AI_PROXY_WORKER }}
           AF_AI_PROXY_HOSTNAME: ${{ secrets.AF_AI_PROXY_HOSTNAME }}
+          AF_CODE_HOSTNAME: ${{ secrets.AF_CODE_HOSTNAME }}
           AF_IMAGE: ${{ steps.image.outputs.ref }}
 
       - name: Deploy
