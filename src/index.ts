@@ -81,6 +81,7 @@ const SANDBOX_CTL_INTERNAL_HOST = "sandbox-ctl.internal";
 const CODE_PORT = 3000;
 const CODE_SERVER_VERSION = "4.151.0";
 const CODE_SERVER_TARBALL_URL = `https://github.com/coder/code-server/releases/download/v${CODE_SERVER_VERSION}/code-server-${CODE_SERVER_VERSION}-linux-amd64.tar.gz`;
+export const CODE_SERVER_TARBALL_SHA256 = "91df6a8166151ff511b353a9e6b55eb07ac510c72f22d1ec2b6283e97a3bdd1a";
 const CODE_USER_DATA_DIR = "/root/.local/share/code-server";
 const CODE_EXTENSIONS_DIR = "/root/.local/share/code-server/extensions";
 const ANTIGRAVITY_EXT_ID = "Google.google-antigravity";
@@ -95,16 +96,26 @@ export interface AiProxyGatewayProps {
  */
 export class AiProxyGateway extends WorkerEntrypoint<Env, AiProxyGatewayProps> {
   async fetch(request: Request): Promise<Response> {
+    const { pathname } = new URL(request.url);
+    if (!pathname.startsWith("/v1/")) {
+      return json({ error: "forbidden path" }, 403);
+    }
     if (!this.env.AI_PROXY) {
       return json({ error: "AI_PROXY is not bound" }, 503);
     }
     const headers = new Headers(request.headers);
-    headers.delete("Authorization");
-    headers.delete("X-AF-User");
-    headers.delete("X-AF-Surface");
-    headers.delete("CF-Access-Client-Id");
-    headers.delete("CF-Access-Client-Secret");
-    headers.delete("Cf-Access-Jwt-Assertion");
+    for (const name of [...headers.keys()]) {
+      const lower = name.toLowerCase();
+      if (
+        lower === "authorization" ||
+        lower === "cookie" ||
+        lower.startsWith("x-af-") ||
+        lower.startsWith("cf-access-") ||
+        lower.startsWith("x-sandbox-")
+      ) {
+        headers.delete(name);
+      }
+    }
     headers.set("X-AF-User", this.ctx.props.sub);
     headers.set("X-AF-Surface", "vscode");
     return this.env.AI_PROXY.fetch(new Request(request, { headers }));
@@ -277,16 +288,21 @@ export class DevSandbox extends DurableObject<Env> {
     }
     try {
       const s = await this.state();
-      const sub = s.sandboxKey || this.ctx.id?.name || "sandbox";
+      const sub = s.sandboxKey || this.ctx.id?.name || null;
+      if (!validKey(sub)) {
+        console.warn("[cf-dev-sandbox] skipping ai proxy intercept: no valid sandbox identity");
+        return;
+      }
       const exportsObj = (
         this.ctx as unknown as {
           exports?: { AiProxyGateway?: (opts: { props: AiProxyGatewayProps }) => Fetcher };
         }
       ).exports;
-      const target = exportsObj?.AiProxyGateway
-        ? exportsObj.AiProxyGateway({ props: { sub } })
-        : this.env.AI_PROXY;
-      await container.interceptOutboundHttps(this.aiProxyHostname, target);
+      if (!exportsObj?.AiProxyGateway) {
+        console.warn("[cf-dev-sandbox] skipping ai proxy intercept: AiProxyGateway export unavailable");
+        return;
+      }
+      await container.interceptOutboundHttps(this.aiProxyHostname, exportsObj.AiProxyGateway({ props: { sub } }));
     } catch (err) {
       console.warn(`[cf-dev-sandbox] ai proxy intercept failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -303,8 +319,11 @@ export class DevSandbox extends DurableObject<Env> {
     }
     try {
       const s = await this.state();
-      const sandboxKey = s.sandboxKey || this.ctx.id?.name;
-      if (!sandboxKey) return;
+      const sandboxKey = s.sandboxKey || this.ctx.id?.name || null;
+      if (!validKey(sandboxKey)) {
+        console.warn("[cf-dev-sandbox] skipping sandbox control intercept: no valid sandbox identity");
+        return;
+      }
       const exportsObj = (
         this.ctx as unknown as {
           exports?: { SandboxControlGateway?: (opts: { props: SandboxControlGatewayProps }) => Fetcher };
@@ -458,7 +477,7 @@ export class DevSandbox extends DurableObject<Env> {
         "  kill_prefix '/opt/code-server/'",
         "  rm -rf /opt/code-server",
         `  mkdir -p /opt/code-server "${CODE_USER_DATA_DIR}/User" "${CODE_USER_DATA_DIR}/Machine" "${CODE_EXTENSIONS_DIR}"`,
-        `  curl -fsSL "${CODE_SERVER_TARBALL_URL}" | tar -xz -C /opt/code-server --strip-components=1`,
+        `  (trap 'rm -f /tmp/code-server.tar.gz' EXIT; curl -fsSL -o /tmp/code-server.tar.gz "${CODE_SERVER_TARBALL_URL}" && printf '%s  /tmp/code-server.tar.gz\\n' "${CODE_SERVER_TARBALL_SHA256}" | sha256sum -c - && tar -xzf /tmp/code-server.tar.gz -C /opt/code-server --strip-components=1)`,
         "  test -x /opt/code-server/bin/code-server",
         '  printf \'%s\\n\' "$cs_ver" > /opt/code-server/.af-version',
         "  if [ ! -f /etc/profile.d/ai-proxy.sh ]; then",
@@ -519,6 +538,10 @@ export class DevSandbox extends DurableObject<Env> {
         `  python3 -c 'import json, sqlite3, sys; p = sys.argv[1]; con = sqlite3.connect(p); con.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)"); con.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", ("builtinChatExtensionEnablementMigration", "true")); drow = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("extensionsIdentifiers/disabled",)).fetchone();\nif drow:\n  raw = drow[0].decode() if isinstance(drow[0], bytes) else str(drow[0])\n  try:\n    arr = json.loads(raw)\n    if isinstance(arr, list):\n      filtered = [x for x in arr if not (isinstance(x, dict) and str(x.get("id", "")).lower() == "github.copilot-chat")]\n      if len(filtered) != len(arr):\n        con.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", ("extensionsIdentifiers/disabled", json.dumps(filtered, separators=(",", ":"))))\n  except Exception:\n    pass\ncon.commit(); con.close()' "$state_db"`,
         "fi",
         "if ! check_port; then",
+        // Intentional tradeoff under Cloudflare Container isolation (workers_dev: false, preview_urls: false,
+        // no public routes): --bind-addr 0.0.0.0:3000 is required by getTcpPort(3000), --auth none relies on
+        // service-binding-only access, and --disable-workspace-trust lets af-sandbox-ttl and chat extensions
+        // run in this isolated single-user container (see commit 0902a08).
         `  nohup /opt/code-server/bin/code-server --bind-addr 0.0.0.0:${CODE_PORT} --auth none --disable-telemetry --disable-update-check --disable-workspace-trust --user-data-dir "${CODE_USER_DATA_DIR}" --extensions-dir "${CODE_EXTENSIONS_DIR}" /workspace >/tmp/code-server.log 2>&1 &`,
         "  for i in $(seq 1 120); do",
         "    if check_port; then exit 0; fi",
