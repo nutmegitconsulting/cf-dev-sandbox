@@ -30,11 +30,17 @@
   // Optional Workers VPC Service for private inference (rendered by scripts/render-wrangler.mjs
   // when AF_LOCAL_INFERENCE_SERVICE_ID or LOCAL_INFERENCE_SERVICE_ID is set).
   // LOCAL_INFERENCE_VPC_SLOT
+  // Optional Service binding to cf-ai-proxy (rendered when AF_AI_PROXY_WORKER is set).
+  // AI_PROXY_SERVICE_SLOT
   "vars": {
     // Dev sandboxes need npm install / git clone. Nothing secret is ever placed inside.
     "ENABLE_INTERNET": "true",
     // lite, basic, standard-1 ... standard-4
-    "SANDBOX_INSTANCE": "standard-3"
+    "SANDBOX_INSTANCE": "standard-3",
+    // Idle timeout in minutes when VS Code is active (headless remains 10m).
+    "CODE_IDLE_MINUTES": "60",
+    // Intercepted HTTPS hostname for the private curated AI proxy (no public DNS required).
+    "AI_PROXY_HOSTNAME": "cf-aig-proxy.dev"
   }
   // Optional secret SANDBOX_TOKEN: when set, every request needs `Authorization: Bearer <token>`.
   // Only for deployments that add a route; leave unset behind a service binding.

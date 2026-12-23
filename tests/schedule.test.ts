@@ -1,14 +1,22 @@
 import { describe, expect, it } from "vitest";
 import {
+  CODE_IDLE_LIMIT_MS,
+  IDLE_LIMIT_MS,
   KEEPALIVE_AFTER_DAYS,
+  LEASE_WARNING_MS,
   clampTimeout,
+  codeIdleLimitMs,
   decodeCapped,
   keepaliveDue,
+  leaseView,
+  nextLease,
+  parseLeaseHours,
   ptyControl,
   ptyCwd,
   ptySize,
   sameSecret,
   validKey,
+  wakeBlockReason,
 } from "../src/schedule";
 
 const DAY = 86_400_000;
@@ -90,5 +98,69 @@ describe("interactive shell", () => {
     expect(ptyControl('{"resize":[120]}')).toBeNull();
     expect(ptyControl("ls -la\n")).toBeNull();
     expect(ptyControl('{"exit":0}')).toBeNull();
+  });
+});
+
+describe("code TTL, leases, and parked wake gate", () => {
+  it("keeps headless idle at 10m and VS Code idle at 60m by default", () => {
+    expect(IDLE_LIMIT_MS).toBe(10 * 60_000);
+    expect(CODE_IDLE_LIMIT_MS).toBe(60 * 60_000);
+    expect(codeIdleLimitMs(undefined)).toBe(60 * 60_000);
+    expect(codeIdleLimitMs("30")).toBe(30 * 60_000);
+    expect(codeIdleLimitMs("0")).toBe(60 * 60_000);
+    expect(codeIdleLimitMs("bad")).toBe(60 * 60_000);
+  });
+
+  it("parses integer lease hours 1..10 only", () => {
+    for (const h of [1, 2, 4, 8, 10]) {
+      expect(parseLeaseHours(h)).toBe(h);
+    }
+    expect(parseLeaseHours(0)).toBeNull();
+    expect(parseLeaseHours(11)).toBeNull();
+    expect(parseLeaseHours(1.5)).toBeNull();
+    expect(parseLeaseHours("2")).toBeNull();
+    expect(parseLeaseHours(null)).toBeNull();
+  });
+
+  it("computes nextLease from tap time without stacking", () => {
+    const t0 = 1_000_000;
+    const first = nextLease(2, t0);
+    expect(first).toEqual({ leaseUntil: t0 + 2 * 3_600_000, lastTapAt: t0 });
+    const renewed = nextLease(10, t0 + 60_000);
+    expect(renewed).toEqual({ leaseUntil: t0 + 60_000 + 10 * 3_600_000, lastTapAt: t0 + 60_000 });
+  });
+
+  it("computes leaseView for active leases, idle fallback, warn, and due", () => {
+    const now = 10_000_000;
+    const active = leaseView({ leaseUntil: now + LEASE_WARNING_MS + 1000 }, now - 1000, CODE_IDLE_LIMIT_MS, now);
+    expect(active).toEqual({
+      stopsAt: now + LEASE_WARNING_MS + 1000,
+      reason: "lease",
+      warn: false,
+      due: false,
+    });
+
+    const warning = leaseView({ leaseUntil: now + 60_000 }, now - 1000, CODE_IDLE_LIMIT_MS, now);
+    expect(warning).toEqual({ stopsAt: now + 60_000, reason: "lease", warn: true, due: false });
+
+    const idle = leaseView({}, now - 55 * 60_000, CODE_IDLE_LIMIT_MS, now);
+    expect(idle).toEqual({
+      stopsAt: now + 5 * 60_000,
+      reason: "idle",
+      warn: true,
+      due: false,
+    });
+
+    const due = leaseView({}, now - 65 * 60_000, CODE_IDLE_LIMIT_MS, now);
+    expect(due.due).toBe(true);
+  });
+
+  it("blocks parked sandboxes unconditionally and asleep sandboxes unless mayStart is 1", () => {
+    expect(wakeBlockReason(true, true, "0")).toBeNull();
+    expect(wakeBlockReason(false, true, "1")).toBe("parked");
+    expect(wakeBlockReason(false, true, "0")).toBe("parked");
+    expect(wakeBlockReason(false, false, "0")).toBe("asleep");
+    expect(wakeBlockReason(false, false, null)).toBe("asleep");
+    expect(wakeBlockReason(false, false, "1")).toBeNull();
   });
 });

@@ -1,0 +1,67 @@
+name: Deploy prod
+
+# Manual production deploy workflow for upstream cf-dev-sandbox.
+# Runs only in nutmegitconsulting/cf-dev-sandbox against the production GitHub environment.
+# Deploys wrangler.prod.jsonc (agent-flare-sandbox) with optional LOCAL_INFERENCE VPC binding.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'nutmegitconsulting/cf-dev-sandbox'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm test
+      - run: npm run check
+
+      - name: Check required production secrets
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          required=(
+            CLOUDFLARE_API_TOKEN
+            CLOUDFLARE_ACCOUNT_ID
+          )
+          missing=()
+          for name in "${required[@]}"; do
+            if [ -z "${!name}" ]; then
+              missing+=("$name")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "Missing required production secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+
+      - name: Render wrangler config
+        run: node scripts/render-wrangler.mjs --config wrangler.prod.jsonc --out wrangler.local.jsonc
+        env:
+          AF_LOCAL_INFERENCE_SERVICE_ID: ${{ secrets.AF_LOCAL_INFERENCE_SERVICE_ID }}
+          AF_AI_PROXY_WORKER: ${{ secrets.AF_AI_PROXY_WORKER }}
+          AF_AI_PROXY_HOSTNAME: ${{ secrets.AF_AI_PROXY_HOSTNAME }}
+
+      - name: Deploy
+        run: npx wrangler deploy -c wrangler.local.jsonc
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
