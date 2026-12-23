@@ -16,7 +16,7 @@ vi.mock("cloudflare:workers", () => {
   return { DurableObject: MockDurableObject, WorkerEntrypoint: MockWorkerEntrypoint };
 });
 
-import { AiProxyGateway, CODE_SERVER_TARBALL_SHA256, DevSandbox, parseProxyPort, SandboxControlGateway } from "../src/index";
+import { AiProxyGateway, CODE_SERVER_TARBALL_SHA256, DevSandbox, SandboxControlGateway } from "../src/index";
 import { TTL_EXT_JS_B64, TTL_EXT_PACKAGE_JSON_B64, TTL_EXT_VERSION } from "../src/ttl-extension";
 
 
@@ -712,19 +712,7 @@ describe("code-server tarball integrity in Dockerfile", () => {
   });
 });
 
-describe("code-port proxy, VSCODE_PROXY_URI, and X-AF-User-Label", () => {
-  it("validates proxy ports and blocks port 3000 and out-of-range values", () => {
-    expect(parseProxyPort("40575")).toBe(40575);
-    expect(parseProxyPort("1024")).toBe(1024);
-    expect(parseProxyPort("65535")).toBe(65535);
-    expect(parseProxyPort("3000")).toBeNull();
-    expect(parseProxyPort("80")).toBeNull();
-    expect(parseProxyPort("1023")).toBeNull();
-    expect(parseProxyPort("65536")).toBeNull();
-    expect(parseProxyPort("abc")).toBeNull();
-    expect(parseProxyPort(null)).toBeNull();
-  });
-
+describe("path-based proxy env and X-AF-User-Label", () => {
   it("AiProxyGateway stamps X-AF-User-Label from props.email and strips container-supplied value", async () => {
     let forwardedHeaders: Headers | undefined;
     const gw = new AiProxyGateway(
@@ -750,45 +738,7 @@ describe("code-port proxy, VSCODE_PROXY_URI, and X-AF-User-Label", () => {
     expect(forwardedHeaders!.get("X-AF-Surface")).toBe("vscode");
   });
 
-  it("routes X-Sandbox-Surface: code-port to getTcpPort(port), rejects invalid ports, and respects parked/stopped", async () => {
-    const fake = fakeSandbox({ running: true, initialStorage: { codeRunning: true } });
-    const badRes = await fake.sandbox.fetch(
-      new Request("https://40575-code-dev.hermes-test.app/", {
-        headers: { "X-Sandbox-Surface": "code-port", "X-Sandbox-Port": "3000", "X-Sandbox-May-Start": "0" },
-      }),
-    );
-    expect(badRes.status).toBe(400);
-
-    const okRes = await fake.sandbox.fetch(
-      new Request("https://40575-code-dev.hermes-test.app/main.js", {
-        headers: { "X-Sandbox-Surface": "code-port", "X-Sandbox-Port": "40575", "X-Sandbox-May-Start": "0" },
-      }),
-    );
-    expect(okRes.status).toBe(200);
-    expect(fake.container.getTcpPort).toHaveBeenCalledWith(3000);
-    const proxiedReq = fake.container.getTcpPort.mock.results[0].value.fetch.mock.calls[0][0] as Request;
-    expect(proxiedReq.url).toBe("http://40575-code-dev.hermes-test.app/proxy/40575/main.js");
-
-    const parkedFake = fakeSandbox({ running: false, initialStorage: { parked: true, parkedReason: "idle" } });
-    const parkedRes = await parkedFake.sandbox.fetch(
-      new Request("https://40575-code-dev.hermes-test.app/", {
-        headers: { "X-Sandbox-Surface": "code-port", "X-Sandbox-Port": "40575", "X-Sandbox-May-Start": "0" },
-      }),
-    );
-    expect(parkedRes.status).toBe(503);
-    expect(parkedFake.container.start).not.toHaveBeenCalled();
-
-    const stoppedFake = fakeSandbox({ running: false });
-    const stoppedRes = await stoppedFake.sandbox.fetch(
-      new Request("https://40575-code-dev.hermes-test.app/", {
-        headers: { "X-Sandbox-Surface": "code-port", "X-Sandbox-Port": "40575", "X-Sandbox-May-Start": "0" },
-      }),
-    );
-    expect(stoppedRes.status).toBe(503);
-    expect(stoppedFake.container.start).not.toHaveBeenCalled();
-  });
-
-  it("persists X-Sandbox-User-Email and exports VSCODE_PROXY_URI + AGY_ALLOWED_DOMAINS in ensureCodeServer()", async () => {
+  it("persists X-Sandbox-User-Email, unsets VSCODE_PROXY_URI, and exports AGY_ALLOWED_DOMAINS in ensureCodeServer()", async () => {
     const fake = fakeSandbox({ running: true, withAiProxy: true });
     await fake.sandbox.fetch(
       new Request("https://code-dev.hermes-test.app/?folder=/workspace", {
@@ -806,7 +756,9 @@ describe("code-port proxy, VSCODE_PROXY_URI, and X-AF-User-Label", () => {
 
     const calls = fake.container.exec.mock.calls.map((c: unknown[]) => (c[0] as string[]).join(" "));
     const codeStartScript = calls.find((cmd: string) => cmd.includes("/opt/code-server/bin/code-server")) ?? "";
-    expect(codeStartScript).toContain('export VSCODE_PROXY_URI="https://{{port}}-code-dev.hermes-test.app"');
+    expect(codeStartScript).toContain("unset VSCODE_PROXY_URI");
+    expect(codeStartScript).not.toContain("export VSCODE_PROXY_URI");
+    expect(codeStartScript).toContain('code_has_env_prefix "VSCODE_PROXY_URI="');
     expect(codeStartScript).toContain('export AGY_ALLOWED_DOMAINS="code-dev.hermes-test.app"');
     expect(codeStartScript).toContain("code_has_env");
   });
