@@ -29,6 +29,6 @@ Read [references/api.md](./references/api.md) (or MCP resource `kanban://api-ref
 
 ## Handling Errors
 
-- **`HTTP 503: go wake the sandbox`**: The user's Hermes container (`AgentSandbox`) is asleep or parked. Do **not** retry in a loop — tell the user to wake Hermes in their browser and try again.
+- **`HTTP 503: go wake hermes`**: The user's Hermes container (`AgentSandbox`) is asleep or parked. Do **not** retry in a loop — tell the user to wake Hermes in their browser and try again.
 - **No `pause`/`resume` REST routes**: In Hermes `a6a70598`, stop/reclaim running work via `POST runs/{run_id}/terminate` or `POST tasks/{task_id}/reclaim`, or change task status via `PATCH tasks/{task_id}`.
 - **Destructive actions** (`DELETE boards/{slug}?delete=true`, `DELETE tasks/{task_id}`, `POST tasks/bulk`, `runs/{run_id}/terminate`): Confirm with the user before deleting data or terminating unrelated runs.
