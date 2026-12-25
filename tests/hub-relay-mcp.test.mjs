@@ -135,7 +135,7 @@ describe("af-hermes-kanban-mcp", () => {
     expect(readOk?.result.isError).toBeUndefined();
     expect(calls[0].url).toBe("https://hermes-kanban.dev/api/plugins/kanban/board?board=main&include_archived=false");
 
-    nextRes = () => Response.json({ error: "go wake the sandbox" }, { status: 503 });
+    nextRes = () => Response.json({ error: "go wake hermes" }, { status: 503 });
     const asleep = await handle({
       jsonrpc: "2.0",
       id: 4,
@@ -143,7 +143,7 @@ describe("af-hermes-kanban-mcp", () => {
       params: { name: "kanban_write", arguments: { method: "POST", path: "tasks", body: { title: "Hi" } } },
     });
     expect(asleep?.result.isError).toBe(true);
-    expect(asleep?.result.content[0].text).toContain("go wake the sandbox");
+    expect(asleep?.result.content[0].text).toContain("go wake hermes");
 
     const tmp = mkdtempSync(join(tmpdir(), "af-kanban-mcp-"));
     try {
