@@ -270,6 +270,8 @@ interface State {
   codeRunning?: boolean;
   /** True once agy --hub + relay have been started in the current container instance. */
   hubRunning?: boolean;
+  /** Default-deny flag synced from X-Sandbox-Antigravity-Allowed header. */
+  antigravityAllowed?: boolean;
   /** Sandbox key (from X-Sandbox-Key) used as X-AF-User for ai.internal. */
   sandboxKey?: string;
   /** Verified Access subject (from X-Sandbox-User-Sub) used by KanbanProxyGateway. */
@@ -501,6 +503,7 @@ export class DevSandbox extends DurableObject<Env> {
       "parkedReason",
       "codeRunning",
       "hubRunning",
+      "antigravityAllowed",
       "sandboxKey",
       "userSub",
       "userEmail",
@@ -641,6 +644,7 @@ export class DevSandbox extends DurableObject<Env> {
       const sBefore = await this.state();
       const rawCodeHost = (sBefore.codeHostname || this.env.CODE_HOSTNAME || "").trim().toLowerCase();
       const codeHost = CODE_HOST_RE.test(rawCodeHost) ? rawCodeHost : "";
+      const agyAllowed = sBefore.antigravityAllowed === true;
       const agyAllowedDomains = codeHost || "";
 
       const script = [
@@ -670,9 +674,13 @@ export class DevSandbox extends DurableObject<Env> {
         "fi",
         `mkdir -p "${CODE_USER_DATA_DIR}/User" "${CODE_USER_DATA_DIR}/Machine" "${CODE_EXTENSIONS_DIR}"`,
         `settings_changed="$(node -e 'const fs=require("fs");const defs={"workbench.colorTheme":"Default Dark Modern","security.workspace.trust.enabled":false,"chat.editor.preferCopilotHarness":false,"chat.defaultToCopilotHarness":false,"chat.editor.localAgent.enabled":true,"chat.byokUtilityModelDefault":"mainAgent","search.exclude":{"**/.secrets/**":true,"**/node_modules/**":true},"files.watcherExclude":{"**/.secrets/**":true,"**/node_modules/**":true}};let any=false;for(const p of ["${CODE_USER_DATA_DIR}/User/settings.json","${CODE_USER_DATA_DIR}/Machine/settings.json"]){let s={};try{s=JSON.parse(fs.readFileSync(p,"utf8"))}catch{}let changed=false;for(const [k,v] of Object.entries(defs)){if(s[k]===undefined){s[k]=v;changed=true}}if(changed){fs.writeFileSync(p,JSON.stringify(s,null,2)+"\\n");any=true}}console.log(any?"1":"0")')"`,
-        `if ! ls -d "${CODE_EXTENSIONS_DIR}"/google.google-antigravity-* >/dev/null 2>&1; then`,
-        `  /opt/code-server/bin/code-server --user-data-dir "${CODE_USER_DATA_DIR}" --extensions-dir "${CODE_EXTENSIONS_DIR}" --install-extension "${ANTIGRAVITY_EXT_ID}" || true`,
-        "fi",
+        ...(agyAllowed
+          ? [
+              `if ! ls -d "${CODE_EXTENSIONS_DIR}"/google.google-antigravity-* >/dev/null 2>&1; then`,
+              `  /opt/code-server/bin/code-server --user-data-dir "${CODE_USER_DATA_DIR}" --extensions-dir "${CODE_EXTENSIONS_DIR}" --install-extension "${ANTIGRAVITY_EXT_ID}" || true`,
+              "fi",
+            ]
+          : []),
         'ext_dir="/opt/code-server/lib/vscode/extensions/af-sandbox-ttl"',
         `ext_ver="${TTL_EXT_VERSION}"`,
         "ext_changed=0",
@@ -718,7 +726,7 @@ export class DevSandbox extends DurableObject<Env> {
         `check_port() { node -e "require('net').connect(${CODE_PORT},'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))" 2>/dev/null; }`,
         `mkdir -p "${CODE_USER_DATA_DIR}/User/globalStorage"`,
         `state_db="${CODE_USER_DATA_DIR}/User/globalStorage/state.vscdb"`,
-        `state_needs_fix="$(python3 -c 'import json, os, sqlite3, sys; p = sys.argv[1];\nif not os.path.exists(p): print("1"); raise SystemExit(0)\ntry:\n  con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)\n  row = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("builtinChatExtensionEnablementMigration",)).fetchone()\n  mig = row[0].decode() if isinstance(row[0], bytes) else str(row[0]) if row else ""\n  drow = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("extensionsIdentifiers/disabled",)).fetchone()\n  con.close()\n  if mig != "true": print("1"); raise SystemExit(0)\n  if drow:\n    raw = drow[0].decode() if isinstance(drow[0], bytes) else str(drow[0])\n    arr = json.loads(raw)\n    if isinstance(arr, list) and any(isinstance(x, dict) and str(x.get("id", "")).lower() == "github.copilot-chat" for x in arr): print("1"); raise SystemExit(0)\n  print("0")\nexcept Exception:\n  print("1")' "$state_db")"`,
+        `state_needs_fix="$(python3 -c 'import json, os, sqlite3, sys; p, allow_agy = sys.argv[1], sys.argv[2] == "1";\nif not os.path.exists(p): print("1"); raise SystemExit(0)\ntry:\n  con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)\n  row = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("builtinChatExtensionEnablementMigration",)).fetchone()\n  mig = row[0].decode() if isinstance(row[0], bytes) else str(row[0]) if row else ""\n  drow = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("extensionsIdentifiers/disabled",)).fetchone()\n  con.close()\n  if mig != "true": print("1"); raise SystemExit(0)\n  arr = []\n  if drow:\n    raw = drow[0].decode() if isinstance(drow[0], bytes) else str(drow[0])\n    parsed = json.loads(raw)\n    if isinstance(parsed, list): arr = parsed\n  if any(isinstance(x, dict) and str(x.get("id", "")).lower() == "github.copilot-chat" for x in arr): print("1"); raise SystemExit(0)\n  has_agy_disabled = any(isinstance(x, dict) and str(x.get("id", "")).lower() == "google.google-antigravity" for x in arr)\n  if (not allow_agy and not has_agy_disabled) or (allow_agy and has_agy_disabled): print("1"); raise SystemExit(0)\n  print("0")\nexcept Exception:\n  print("1")' "$state_db" "${agyAllowed ? "1" : "0"}")"`,
         'code_env_needs_restart=0',
         `if check_port && code_has_env_prefix "VSCODE_PROXY_URI="; then code_env_needs_restart=1; fi`,
         ...(codeHost
@@ -734,7 +742,7 @@ export class DevSandbox extends DurableObject<Env> {
         "  done",
         "fi",
         'if [ "$state_needs_fix" = "1" ]; then',
-        `  python3 -c 'import json, sqlite3, sys; p = sys.argv[1]; con = sqlite3.connect(p); con.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)"); con.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", ("builtinChatExtensionEnablementMigration", "true")); drow = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("extensionsIdentifiers/disabled",)).fetchone();\nif drow:\n  raw = drow[0].decode() if isinstance(drow[0], bytes) else str(drow[0])\n  try:\n    arr = json.loads(raw)\n    if isinstance(arr, list):\n      filtered = [x for x in arr if not (isinstance(x, dict) and str(x.get("id", "")).lower() == "github.copilot-chat")]\n      if len(filtered) != len(arr):\n        con.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", ("extensionsIdentifiers/disabled", json.dumps(filtered, separators=(",", ":"))))\n  except Exception:\n    pass\ncon.commit(); con.close()' "$state_db"`,
+        `  python3 -c 'import json, sqlite3, sys; p, allow_agy = sys.argv[1], sys.argv[2] == "1"; con = sqlite3.connect(p); con.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)"); con.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", ("builtinChatExtensionEnablementMigration", "true")); drow = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("extensionsIdentifiers/disabled",)).fetchone();\narr = []\nif drow:\n  raw = drow[0].decode() if isinstance(drow[0], bytes) else str(drow[0])\n  try:\n    parsed = json.loads(raw)\n    if isinstance(parsed, list): arr = parsed\n  except Exception:\n    pass\nfiltered = [x for x in arr if not (isinstance(x, dict) and str(x.get("id", "")).lower() in ("github.copilot-chat", "google.google-antigravity"))]\nif not allow_agy:\n  filtered.append({"id": "google.google-antigravity"})\nif filtered != arr:\n  con.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", ("extensionsIdentifiers/disabled", json.dumps(filtered, separators=(",", ":"))))\ncon.commit(); con.close()' "$state_db" "${agyAllowed ? "1" : "0"}"`,
         "fi",
         "if ! check_port; then",
         // Intentional tradeoff under Cloudflare Container isolation (workers_dev: false, preview_urls: false,
@@ -1035,6 +1043,16 @@ export class DevSandbox extends DurableObject<Env> {
       const existingHost = await this.ctx.storage.get<string>("codeHostname");
       if (existingHost !== codeHostHeader) {
         await this.ctx.storage.put("codeHostname", codeHostHeader);
+        this.codeEnsured = false;
+      }
+    }
+
+    const agyAllowedHeader = request.headers.get("X-Sandbox-Antigravity-Allowed")?.trim();
+    if (agyAllowedHeader === "1" || agyAllowedHeader === "0") {
+      const allowed = agyAllowedHeader === "1";
+      const existingAllowed = await this.ctx.storage.get<boolean>("antigravityAllowed");
+      if (existingAllowed !== allowed) {
+        await this.ctx.storage.put("antigravityAllowed", allowed);
         this.codeEnsured = false;
       }
     }

@@ -454,7 +454,7 @@ describe("code-server lazy-start, root proxy, and parked gate", () => {
   });
 
   it("wakes asleep sandbox on document load (mayStart=1), runs code-server start script with upgrade & model sync, and proxies to port 3000", async () => {
-    const fake = fakeSandbox({ running: false });
+    const fake = fakeSandbox({ running: false, initialStorage: { antigravityAllowed: true } });
     const res = await fake.sandbox.fetch(
       new Request("https://sandbox/?folder=/workspace", {
         headers: {
@@ -912,5 +912,46 @@ describe("agy --hub & Kanban outbound intercept", () => {
     await fake.sandbox.alarm();
     expect(fake.container.destroy).toHaveBeenCalledWith("idle");
     expect(fake.storageMap.get("hubRunning")).toBe(false);
+  });
+
+  it("persists X-Sandbox-Antigravity-Allowed, invalidates codeEnsured on change, and toggles google.google-antigravity in ensureCodeServer()", async () => {
+    const fake = fakeSandbox({ running: true, initialStorage: { codeRunning: true } });
+
+    // Default-deny when header absent/0: skips --install-extension and passes "0" to state.vscdb scripts
+    await fake.sandbox.fetch(
+      new Request("https://code-dev.hermes-test.app/?folder=/workspace", {
+        headers: {
+          "X-Sandbox-Surface": "code",
+          "X-Sandbox-May-Start": "1",
+          "X-Sandbox-Antigravity-Allowed": "0",
+        },
+      }),
+    );
+    expect(fake.storageMap.get("antigravityAllowed")).toBe(false);
+    const scriptDenied =
+      fake.execCalls.find((argv) => (argv[2] ?? "").includes("/opt/code-server/bin/code-server"))?.[2] ?? "";
+    expect(scriptDenied).not.toContain('--install-extension "Google.google-antigravity"');
+    expect(scriptDenied).toContain('"$state_db" "0"');
+    expect(scriptDenied).toContain('filtered.append({"id": "google.google-antigravity"})');
+
+    // Flip to allowed: invalidates codeEnsured, re-runs script with --install-extension and "1"
+    const beforeAllowExecs = fake.execCalls.length;
+    await fake.sandbox.fetch(
+      new Request("https://code-dev.hermes-test.app/?folder=/workspace", {
+        headers: {
+          "X-Sandbox-Surface": "code",
+          "X-Sandbox-May-Start": "1",
+          "X-Sandbox-Antigravity-Allowed": "1",
+        },
+      }),
+    );
+    expect(fake.storageMap.get("antigravityAllowed")).toBe(true);
+    expect(fake.execCalls.length).toBeGreaterThan(beforeAllowExecs);
+    const scriptAllowed =
+      fake.execCalls
+        .slice(beforeAllowExecs)
+        .find((argv) => (argv[2] ?? "").includes("/opt/code-server/bin/code-server"))?.[2] ?? "";
+    expect(scriptAllowed).toContain('--install-extension "Google.google-antigravity"');
+    expect(scriptAllowed).toContain('"$state_db" "1"');
   });
 });
