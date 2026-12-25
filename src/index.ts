@@ -47,6 +47,13 @@ import {
   wakeBlockReason,
 } from "./schedule";
 import {
+  HUB_ASSETS_VERSION,
+  HUB_RELAY_JS_B64,
+  KANBAN_API_MD_B64,
+  KANBAN_MCP_JS_B64,
+  KANBAN_SKILL_MD_B64,
+} from "./hub-assets";
+import {
   TTL_EXT_JS_B64,
   TTL_EXT_PACKAGE_JSON_B64,
   TTL_EXT_VERSION,
@@ -66,7 +73,11 @@ export interface Env {
   AI_PROXY?: Fetcher;
   /** Intercepted HTTPS hostname for AI_PROXY (default cf-aig-proxy.dev). */
   AI_PROXY_HOSTNAME?: string;
-  /** Optional idle timeout in minutes when VS Code is active (default 20). */
+  /** Optional Service binding to agent-flare's `KanbanGateway` entrypoint. */
+  AGENT_FLARE?: Fetcher;
+  /** Intercepted HTTPS hostname for Hermes Kanban bridge (default hermes-kanban.dev). */
+  HERMES_KANBAN_HOSTNAME?: string;
+  /** Optional idle timeout in minutes when VS Code or agy --hub is active (default 60). */
   CODE_IDLE_MINUTES?: string;
   /** Optional public hostname for code-server (e.g. code-dev.hermes-test.app). */
   CODE_HOSTNAME?: string;
@@ -82,8 +93,17 @@ const CODE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*
  */
 const LOCAL_INFERENCE_INTERNAL_HOST = "local-inference.internal";
 const DEFAULT_AI_PROXY_HOSTNAME = "cf-aig-proxy.dev";
+const DEFAULT_HERMES_KANBAN_HOSTNAME = "hermes-kanban.dev";
 const SANDBOX_CTL_INTERNAL_HOST = "sandbox-ctl.internal";
 const CODE_PORT = 3000;
+const AGY_HUB_PORT = 4400;
+const AGY_RELAY_PORT = 4401;
+const AGY_VERSION = "1.6.4";
+const AGY_MIN_VERSION = "1.6.2";
+const AGY_TARBALL_URL =
+  "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-x64/cli_linux_x64.tar.gz";
+const AGY_TARBALL_SHA512 =
+  "ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272";
 const CODE_SERVER_VERSION = "4.151.0";
 const CODE_SERVER_TARBALL_URL = `https://github.com/coder/code-server/releases/download/v${CODE_SERVER_VERSION}/code-server-${CODE_SERVER_VERSION}-linux-amd64.tar.gz`;
 export const CODE_SERVER_TARBALL_SHA256 = "91df6a8166151ff511b353a9e6b55eb07ac510c72f22d1ec2b6283e97a3bdd1a";
@@ -171,6 +191,63 @@ export class SandboxControlGateway extends WorkerEntrypoint<Env, SandboxControlG
   }
 }
 
+export interface KanbanProxyGatewayProps {
+  sandboxKey: string;
+  userSub?: string;
+}
+
+/**
+ * Outbound HTTPS intercept gateway for `https://hermes-kanban.dev` from inside DevSandbox.
+ * Strips untrusted container headers, stamps `X-AF-User-Sub` from DO-trusted props (falling
+ * back to an internal DO read if the container booted before `userSub` was persisted), and
+ * forwards to `AGENT_FLARE` (bound to `dev-agent-flare`'s `KanbanGateway` entrypoint).
+ */
+export class KanbanProxyGateway extends WorkerEntrypoint<Env, KanbanProxyGatewayProps> {
+  async fetch(request: Request): Promise<Response> {
+    if (!this.env.AGENT_FLARE) {
+      return json({ error: "AGENT_FLARE is not bound" }, 503);
+    }
+    let userSub = this.ctx.props.userSub?.trim() || "";
+    if (!userSub && validKey(this.ctx.props.sandboxKey)) {
+      const lookup = await this.env.DEV_SANDBOX.getByName(this.ctx.props.sandboxKey).fetch(
+        new Request("https://dev-sandbox.internal/_internal/user-sub", {
+          headers: { "X-Sandbox-Key": this.ctx.props.sandboxKey },
+        }),
+      );
+      if (lookup.ok) {
+        const data = (await lookup.json().catch(() => null)) as { userSub?: string } | null;
+        if (typeof data?.userSub === "string") userSub = data.userSub.trim();
+      }
+    }
+    if (!userSub) {
+      return json({ error: "sandbox has no user identity" }, 500);
+    }
+    const headers = new Headers(request.headers);
+    for (const name of [...headers.keys()]) {
+      const lower = name.toLowerCase();
+      if (
+        lower === "authorization" ||
+        lower === "cookie" ||
+        lower === "cf-container-target-port" ||
+        lower.startsWith("x-af-") ||
+        lower.startsWith("cf-access-") ||
+        lower.startsWith("x-sandbox-")
+      ) {
+        headers.delete(name);
+      }
+    }
+    headers.set("X-AF-User-Sub", userSub);
+    return this.env.AGENT_FLARE.fetch(
+      new Request(request.url, {
+        method: request.method,
+        headers,
+        body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+        ...(request.body && request.method !== "GET" && request.method !== "HEAD" ? { duplex: "half" } : {}),
+      } as RequestInit),
+    );
+  }
+}
+
 /** Durable Object storage. Times are epoch milliseconds. */
 interface State {
   snapshotId?: string;
@@ -191,8 +268,14 @@ interface State {
   parkedReason?: "idle" | "user-stop";
   /** True once code-server has been started in the current container instance. */
   codeRunning?: boolean;
+  /** True once agy --hub + relay have been started in the current container instance. */
+  hubRunning?: boolean;
+  /** Default-deny flag synced from X-Sandbox-Antigravity-Allowed header. */
+  antigravityAllowed?: boolean;
   /** Sandbox key (from X-Sandbox-Key) used as X-AF-User for ai.internal. */
   sandboxKey?: string;
+  /** Verified Access subject (from X-Sandbox-User-Sub) used by KanbanProxyGateway. */
+  userSub?: string;
   /** Verified Access email (from X-Sandbox-User-Email) forwarded as X-AF-User-Label. */
   userEmail?: string;
   /** Public code-server hostname (from X-Sandbox-Code-Hostname) for AGY_ALLOWED_DOMAINS. */
@@ -233,6 +316,8 @@ export class DevSandbox extends DurableObject<Env> {
   private ptyActivityWritten = 0;
   /** True once ensureCodeServer() has verified code-server & af-sandbox-ttl in this DO instance. */
   private codeEnsured = false;
+  /** True once ensureAgyHub() has verified agy --hub & relay in this DO instance. */
+  private hubEnsured = false;
   /** True while an idle or user-requested save+destroy sequence is in flight. */
   private stopping = false;
 
@@ -258,6 +343,7 @@ export class DevSandbox extends DurableObject<Env> {
         await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
         await this.registerLocalInferenceIntercept();
         await this.registerAiProxyIntercept();
+        await this.registerKanbanIntercept();
         await this.registerSandboxControlIntercept();
       });
     }
@@ -286,6 +372,49 @@ export class DevSandbox extends DurableObject<Env> {
 
   private get aiProxyHostname(): string {
     return (this.env.AI_PROXY_HOSTNAME || DEFAULT_AI_PROXY_HOSTNAME).trim() || DEFAULT_AI_PROXY_HOSTNAME;
+  }
+
+  private get hermesKanbanHostname(): string {
+    return (this.env.HERMES_KANBAN_HOSTNAME || DEFAULT_HERMES_KANBAN_HOSTNAME).trim() || DEFAULT_HERMES_KANBAN_HOSTNAME;
+  }
+
+  /**
+   * Registers the HTTPS outbound intercept for `HERMES_KANBAN_HOSTNAME` (default
+   * `hermes-kanban.dev`), routing through `KanbanProxyGateway` -> `AGENT_FLARE` (`KanbanGateway`).
+   * Must be registered before `container.start()`. Fail-soft.
+   */
+  private async registerKanbanIntercept(): Promise<void> {
+    if (!this.env.AGENT_FLARE) return;
+    const container = this.ctx.container;
+    if (!container || typeof container.interceptOutboundHttps !== "function") {
+      console.warn("[cf-dev-sandbox] container HTTPS intercept surface unavailable for kanban");
+      return;
+    }
+    try {
+      const s = await this.state();
+      const sandboxKey = s.sandboxKey || this.ctx.id?.name || null;
+      if (!validKey(sandboxKey)) {
+        console.warn("[cf-dev-sandbox] skipping kanban intercept: no valid sandbox identity");
+        return;
+      }
+      const exportsObj = (
+        this.ctx as unknown as {
+          exports?: { KanbanProxyGateway?: (opts: { props: KanbanProxyGatewayProps }) => Fetcher };
+        }
+      ).exports;
+      if (!exportsObj?.KanbanProxyGateway) {
+        console.warn("[cf-dev-sandbox] skipping kanban intercept: KanbanProxyGateway export unavailable");
+        return;
+      }
+      await container.interceptOutboundHttps(
+        this.hermesKanbanHostname,
+        exportsObj.KanbanProxyGateway({
+          props: { sandboxKey, ...(s.userSub ? { userSub: s.userSub } : {}) },
+        }),
+      );
+    } catch (err) {
+      console.warn(`[cf-dev-sandbox] kanban intercept failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   /**
@@ -373,11 +502,37 @@ export class DevSandbox extends DurableObject<Env> {
       "parked",
       "parkedReason",
       "codeRunning",
+      "hubRunning",
+      "antigravityAllowed",
       "sandboxKey",
+      "userSub",
       "userEmail",
       "codeHostname",
     ]);
     return Object.fromEntries(entries) as State;
+  }
+
+  /**
+   * Shell snippet that materializes/upgrades the agy hub relay, thin kanban MCP server,
+   * global `hermes-kanban` Antigravity skill, and idempotently merges `mcp_config.json`.
+   * Safe to run on both fresh images and older snapshots without touching /workspace data.
+   */
+  private kanbanAssetsScript(): string {
+    return [
+      'hub_assets_dir="/usr/local/lib/af-hub"',
+      'skill_dir="/root/.gemini/config/skills/hermes-kanban"',
+      `hub_assets_ver="${HUB_ASSETS_VERSION}"`,
+      'if [ "$(cat "$hub_assets_dir/.af-version" 2>/dev/null || true)" != "$hub_assets_ver" ] || [ ! -f "$hub_assets_dir/af-agy-hub-relay.mjs" ] || [ ! -f "$hub_assets_dir/af-hermes-kanban-mcp.mjs" ] || [ ! -f "$skill_dir/SKILL.md" ] || [ ! -f "$skill_dir/references/api.md" ]; then',
+      '  mkdir -p "$hub_assets_dir" "$skill_dir/references"',
+      `  printf '%s' '${HUB_RELAY_JS_B64}' | base64 -d > "$hub_assets_dir/af-agy-hub-relay.mjs"`,
+      `  printf '%s' '${KANBAN_MCP_JS_B64}' | base64 -d > "$hub_assets_dir/af-hermes-kanban-mcp.mjs"`,
+      `  printf '%s' '${KANBAN_SKILL_MD_B64}' | base64 -d > "$skill_dir/SKILL.md"`,
+      `  printf '%s' '${KANBAN_API_MD_B64}' | base64 -d > "$skill_dir/references/api.md"`,
+      '  chmod 0755 "$hub_assets_dir/af-agy-hub-relay.mjs" "$hub_assets_dir/af-hermes-kanban-mcp.mjs"',
+      '  printf \'%s\\n\' "$hub_assets_ver" > "$hub_assets_dir/.af-version"',
+      "fi",
+      `node -e 'const fs=require("fs"),p="/root/.gemini/config/mcp_config.json";let cfg={};try{const raw=fs.readFileSync(p,"utf8").trim();if(raw)cfg=JSON.parse(raw);}catch{}if(!cfg.mcpServers||typeof cfg.mcpServers!=="object")cfg.mcpServers={};const cur=cfg.mcpServers["hermes-kanban"];const want={command:"node",args:["/usr/local/lib/af-hub/af-hermes-kanban-mcp.mjs"],env:{HERMES_KANBAN_HOSTNAME:${JSON.stringify(this.hermesKanbanHostname)}}};if(JSON.stringify(cur)!==JSON.stringify(want)){cfg.mcpServers["hermes-kanban"]=want;fs.mkdirSync("/root/.gemini/config",{recursive:true});fs.writeFileSync(p,JSON.stringify(cfg,null,2)+"\\n");}'`,
+    ].join("\n");
   }
 
   private get container(): Container {
@@ -440,6 +595,7 @@ export class DevSandbox extends DurableObject<Env> {
     // Register outbound intercepts (especially interceptOutboundHttps) BEFORE container.start().
     await this.registerLocalInferenceIntercept();
     await this.registerAiProxyIntercept();
+    await this.registerKanbanIntercept();
     await this.registerSandboxControlIntercept();
     container.start({
       ...(snapshotId ? { containerSnapshot: { id: snapshotId } } : { image: container.images.sandbox }),
@@ -449,8 +605,11 @@ export class DevSandbox extends DurableObject<Env> {
     });
     // A restore resets the snapshot's 30 days. With no snapshot, nothing is on disk worth saving yet.
     this.codeEnsured = false;
+    this.hubEnsured = false;
     await this.ctx.storage.put(
-      snapshotId ? { snapshotAnchor: now, savedAt: now, codeRunning: false } : { savedAt: now, codeRunning: false },
+      snapshotId
+        ? { snapshotAnchor: now, savedAt: now, codeRunning: false, hubRunning: false }
+        : { savedAt: now, codeRunning: false, hubRunning: false },
     );
     await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
     await this.trustCloudflareCa();
@@ -485,6 +644,7 @@ export class DevSandbox extends DurableObject<Env> {
       const sBefore = await this.state();
       const rawCodeHost = (sBefore.codeHostname || this.env.CODE_HOSTNAME || "").trim().toLowerCase();
       const codeHost = CODE_HOST_RE.test(rawCodeHost) ? rawCodeHost : "";
+      const agyAllowed = sBefore.antigravityAllowed === true;
       const agyAllowedDomains = codeHost || "";
 
       const script = [
@@ -514,9 +674,13 @@ export class DevSandbox extends DurableObject<Env> {
         "fi",
         `mkdir -p "${CODE_USER_DATA_DIR}/User" "${CODE_USER_DATA_DIR}/Machine" "${CODE_EXTENSIONS_DIR}"`,
         `settings_changed="$(node -e 'const fs=require("fs");const defs={"workbench.colorTheme":"Default Dark Modern","security.workspace.trust.enabled":false,"chat.editor.preferCopilotHarness":false,"chat.defaultToCopilotHarness":false,"chat.editor.localAgent.enabled":true,"chat.byokUtilityModelDefault":"mainAgent","search.exclude":{"**/.secrets/**":true,"**/node_modules/**":true},"files.watcherExclude":{"**/.secrets/**":true,"**/node_modules/**":true}};let any=false;for(const p of ["${CODE_USER_DATA_DIR}/User/settings.json","${CODE_USER_DATA_DIR}/Machine/settings.json"]){let s={};try{s=JSON.parse(fs.readFileSync(p,"utf8"))}catch{}let changed=false;for(const [k,v] of Object.entries(defs)){if(s[k]===undefined){s[k]=v;changed=true}}if(changed){fs.writeFileSync(p,JSON.stringify(s,null,2)+"\\n");any=true}}console.log(any?"1":"0")')"`,
-        `if ! ls -d "${CODE_EXTENSIONS_DIR}"/google.google-antigravity-* >/dev/null 2>&1; then`,
-        `  /opt/code-server/bin/code-server --user-data-dir "${CODE_USER_DATA_DIR}" --extensions-dir "${CODE_EXTENSIONS_DIR}" --install-extension "${ANTIGRAVITY_EXT_ID}" || true`,
-        "fi",
+        ...(agyAllowed
+          ? [
+              `if ! ls -d "${CODE_EXTENSIONS_DIR}"/google.google-antigravity-* >/dev/null 2>&1; then`,
+              `  /opt/code-server/bin/code-server --user-data-dir "${CODE_USER_DATA_DIR}" --extensions-dir "${CODE_EXTENSIONS_DIR}" --install-extension "${ANTIGRAVITY_EXT_ID}" || true`,
+              "fi",
+            ]
+          : []),
         'ext_dir="/opt/code-server/lib/vscode/extensions/af-sandbox-ttl"',
         `ext_ver="${TTL_EXT_VERSION}"`,
         "ext_changed=0",
@@ -548,8 +712,10 @@ export class DevSandbox extends DurableObject<Env> {
         `export AF_SANDBOX_RELAY_URL="http://${SANDBOX_CTL_INTERNAL_HOST}"`,
         `export AF_CODE_USER_DATA_DIR="${CODE_USER_DATA_DIR}"`,
         `export AI_PROXY_HOSTNAME="${this.aiProxyHostname}"`,
+        `export HERMES_KANBAN_HOSTNAME="${this.hermesKanbanHostname}"`,
         `export NODE_EXTRA_CA_CERTS="/etc/cloudflare/certs/cloudflare-containers-ca.crt"`,
         `export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"`,
+        this.kanbanAssetsScript(),
         `unset VSCODE_PROXY_URI`,
         ...(codeHost
           ? [
@@ -560,7 +726,7 @@ export class DevSandbox extends DurableObject<Env> {
         `check_port() { node -e "require('net').connect(${CODE_PORT},'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))" 2>/dev/null; }`,
         `mkdir -p "${CODE_USER_DATA_DIR}/User/globalStorage"`,
         `state_db="${CODE_USER_DATA_DIR}/User/globalStorage/state.vscdb"`,
-        `state_needs_fix="$(python3 -c 'import json, os, sqlite3, sys; p = sys.argv[1];\nif not os.path.exists(p): print("1"); raise SystemExit(0)\ntry:\n  con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)\n  row = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("builtinChatExtensionEnablementMigration",)).fetchone()\n  mig = row[0].decode() if isinstance(row[0], bytes) else str(row[0]) if row else ""\n  drow = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("extensionsIdentifiers/disabled",)).fetchone()\n  con.close()\n  if mig != "true": print("1"); raise SystemExit(0)\n  if drow:\n    raw = drow[0].decode() if isinstance(drow[0], bytes) else str(drow[0])\n    arr = json.loads(raw)\n    if isinstance(arr, list) and any(isinstance(x, dict) and str(x.get("id", "")).lower() == "github.copilot-chat" for x in arr): print("1"); raise SystemExit(0)\n  print("0")\nexcept Exception:\n  print("1")' "$state_db")"`,
+        `state_needs_fix="$(python3 -c 'import json, os, sqlite3, sys; p, allow_agy = sys.argv[1], sys.argv[2] == "1";\nif not os.path.exists(p): print("1"); raise SystemExit(0)\ntry:\n  con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)\n  row = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("builtinChatExtensionEnablementMigration",)).fetchone()\n  mig = row[0].decode() if isinstance(row[0], bytes) else str(row[0]) if row else ""\n  drow = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("extensionsIdentifiers/disabled",)).fetchone()\n  con.close()\n  if mig != "true": print("1"); raise SystemExit(0)\n  arr = []\n  if drow:\n    raw = drow[0].decode() if isinstance(drow[0], bytes) else str(drow[0])\n    parsed = json.loads(raw)\n    if isinstance(parsed, list): arr = parsed\n  if any(isinstance(x, dict) and str(x.get("id", "")).lower() == "github.copilot-chat" for x in arr): print("1"); raise SystemExit(0)\n  has_agy_disabled = any(isinstance(x, dict) and str(x.get("id", "")).lower() == "google.google-antigravity" for x in arr)\n  if (not allow_agy and not has_agy_disabled) or (allow_agy and has_agy_disabled): print("1"); raise SystemExit(0)\n  print("0")\nexcept Exception:\n  print("1")' "$state_db" "${agyAllowed ? "1" : "0"}")"`,
         'code_env_needs_restart=0',
         `if check_port && code_has_env_prefix "VSCODE_PROXY_URI="; then code_env_needs_restart=1; fi`,
         ...(codeHost
@@ -576,7 +742,7 @@ export class DevSandbox extends DurableObject<Env> {
         "  done",
         "fi",
         'if [ "$state_needs_fix" = "1" ]; then',
-        `  python3 -c 'import json, sqlite3, sys; p = sys.argv[1]; con = sqlite3.connect(p); con.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)"); con.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", ("builtinChatExtensionEnablementMigration", "true")); drow = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("extensionsIdentifiers/disabled",)).fetchone();\nif drow:\n  raw = drow[0].decode() if isinstance(drow[0], bytes) else str(drow[0])\n  try:\n    arr = json.loads(raw)\n    if isinstance(arr, list):\n      filtered = [x for x in arr if not (isinstance(x, dict) and str(x.get("id", "")).lower() == "github.copilot-chat")]\n      if len(filtered) != len(arr):\n        con.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", ("extensionsIdentifiers/disabled", json.dumps(filtered, separators=(",", ":"))))\n  except Exception:\n    pass\ncon.commit(); con.close()' "$state_db"`,
+        `  python3 -c 'import json, sqlite3, sys; p, allow_agy = sys.argv[1], sys.argv[2] == "1"; con = sqlite3.connect(p); con.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)"); con.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", ("builtinChatExtensionEnablementMigration", "true")); drow = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("extensionsIdentifiers/disabled",)).fetchone();\narr = []\nif drow:\n  raw = drow[0].decode() if isinstance(drow[0], bytes) else str(drow[0])\n  try:\n    parsed = json.loads(raw)\n    if isinstance(parsed, list): arr = parsed\n  except Exception:\n    pass\nfiltered = [x for x in arr if not (isinstance(x, dict) and str(x.get("id", "")).lower() in ("github.copilot-chat", "google.google-antigravity"))]\nif not allow_agy:\n  filtered.append({"id": "google.google-antigravity"})\nif filtered != arr:\n  con.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", ("extensionsIdentifiers/disabled", json.dumps(filtered, separators=(",", ":"))))\ncon.commit(); con.close()' "$state_db" "${agyAllowed ? "1" : "0"}"`,
         "fi",
         "if ! check_port; then",
         // Intentional tradeoff under Cloudflare Container isolation (workers_dev: false, preview_urls: false,
@@ -612,6 +778,102 @@ export class DevSandbox extends DurableObject<Env> {
     });
     await this.alarmBy(Date.now() + CHECK_INTERVAL_MS);
     return this.container;
+  }
+
+  /**
+   * Lazy-starts `agy --hub` (127.0.0.1:4400) + `af-agy-hub-relay.mjs` (0.0.0.0:4401).
+   * Materializes/upgrades relay, MCP server, skill, and `agy` binary in-place on older snapshots.
+   * Captures `#t=<token>` strictly into `/run/af-agy-hub/token` (0600) — never logged.
+   */
+  private async ensureAgyHub(): Promise<string> {
+    let token = "";
+    await this.exclusive(async () => {
+      await this.boot();
+      await this.ctx.storage.delete("keepaliveUntil");
+      await this.ctx.storage.delete("parked");
+      await this.ctx.storage.delete("parkedReason");
+      await this.container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+
+      const script = [
+        "set -euo pipefail",
+        `export NODE_EXTRA_CA_CERTS="/etc/cloudflare/certs/cloudflare-containers-ca.crt"`,
+        `export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"`,
+        `export AI_PROXY_HOSTNAME="${this.aiProxyHostname}"`,
+        `export HERMES_KANBAN_HOSTNAME="${this.hermesKanbanHostname}"`,
+        "if [ -s /etc/cloudflare/certs/cloudflare-containers-ca.crt ]; then",
+        "  mkdir -p /usr/local/share/ca-certificates",
+        "  cp /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-container.crt",
+        "  update-ca-certificates >/dev/null 2>&1 || true",
+        "fi",
+        this.kanbanAssetsScript(),
+        // Locate or upgrade agy binary (>= AGY_MIN_VERSION) in-place without losing snapshot data.
+        'agy_bin=""',
+        'for cand in /usr/local/bin/agy /root/.gemini/bin/agy /root/.local/bin/agy; do',
+        '  if [ -x "$cand" ]; then agy_bin="$cand"; break; fi',
+        "done",
+        `ver_ok() { node -e 'const [a,b]=process.argv.slice(1).map(s=>(s.match(/\\d+/g)||[]).slice(0,3).map(Number));for(let i=0;i<3;i++){if((a[i]||0)!==(b[i]||0))process.exit((a[i]||0)>(b[i]||0)?0:1)}process.exit(0)' -- "$1" "${AGY_MIN_VERSION}"; }`,
+        'need_agy=1',
+        'if [ -n "$agy_bin" ]; then',
+        '  cur_ver="$("$agy_bin" --version 2>/dev/null || true)"',
+        '  if ver_ok "$cur_ver"; then need_agy=0; fi',
+        "fi",
+        'if [ "$need_agy" = "1" ]; then',
+        `  (trap 'rm -rf /tmp/agy.tar.gz /tmp/agy-extract' EXIT; mkdir -p /tmp/agy-extract && curl -fsSL -o /tmp/agy.tar.gz "${AGY_TARBALL_URL}" && printf '%s  /tmp/agy.tar.gz\\n' "${AGY_TARBALL_SHA512}" | sha512sum -c - && tar -xzf /tmp/agy.tar.gz -C /tmp/agy-extract && install -m 0755 /tmp/agy-extract/antigravity /usr/local/bin/agy && printf '%s\\n' "${AGY_VERSION}" > /usr/local/bin/.af-agy-version)`,
+        '  agy_bin="/usr/local/bin/agy"',
+        "fi",
+        `check_port() { node -e "require('net').connect(Number(process.argv[1]),'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))" -- "$1" 2>/dev/null; }`,
+        `kill_match() { node -e 'const fs=require("fs"),needle=process.argv[1],skip=new Set([String(process.pid),String(process.ppid)]);for(const e of fs.readdirSync("/proc")){if(!/^\\d+$/.test(e)||skip.has(e))continue;try{const a=fs.readFileSync("/proc/"+e+"/cmdline","utf8").split("\\0").filter(Boolean);if(!a.length||a.includes("-c")||a.includes("-lc")||a.includes("-e"))continue;if(a.some((s)=>s.includes(needle))){try{process.kill(Number(e),"SIGTERM")}catch{}}}catch{}}' -- "$1"; }`,
+        'tok_file="/run/af-agy-hub/token"',
+        'mkdir -p /run/af-agy-hub && chmod 700 /run/af-agy-hub',
+        'hub_ok=0',
+        `if check_port ${AGY_HUB_PORT} && check_port ${AGY_RELAY_PORT} && [ -s "$tok_file" ]; then hub_ok=1; fi`,
+        'if [ "$hub_ok" = "0" ]; then',
+        '  kill_match "af-agy-hub-relay.mjs"',
+        '  kill_match "--hub-port"',
+        '  rm -f "$tok_file"',
+        '  for i in $(seq 1 20); do',
+        `    if ! check_port ${AGY_HUB_PORT} && ! check_port ${AGY_RELAY_PORT}; then break; fi`,
+        "    sleep 0.2",
+        "  done",
+        // Spawn agy --hub via a tiny Node launcher that extracts #t=<token> into 0600 tok_file and redacts it from logs.
+        `  nohup node -e 'const {spawn}=require("child_process"),fs=require("fs");const [bin,tokFile,port]=process.argv.slice(1);const log=fs.openSync("/tmp/af-agy-hub.log","a",0o600);const p=spawn(bin,["--hub","--hub-port",port,"--add-dir","/workspace"],{cwd:"/workspace",stdio:["ignore","pipe","pipe"],env:process.env});const handle=(buf)=>{const s=buf.toString();const m=s.match(/#t=([A-Za-z0-9._~-]+)/);if(m){fs.writeFileSync(tokFile,m[1],{mode:0o600});}fs.writeSync(log,s.replace(/#t=[A-Za-z0-9._~-]+/g,"#t=<REDACTED>"));};p.stdout.on("data",handle);p.stderr.on("data",handle);p.on("exit",code=>process.exit(code??0));process.on("SIGTERM",()=>{try{p.kill("SIGTERM")}catch{}});' -- "$agy_bin" "$tok_file" "${AGY_HUB_PORT}" >/dev/null 2>&1 &`,
+        `  nohup env AGY_HUB_PORT=${AGY_HUB_PORT} AGY_RELAY_PORT=${AGY_RELAY_PORT} node /usr/local/lib/af-hub/af-agy-hub-relay.mjs >/tmp/af-agy-hub-relay.log 2>&1 &`,
+        "  for i in $(seq 1 120); do",
+        `    if check_port ${AGY_HUB_PORT} && check_port ${AGY_RELAY_PORT} && [ -s "$tok_file" ]; then break; fi`,
+        "    sleep 0.25",
+        "  done",
+        `  if ! check_port ${AGY_HUB_PORT} || ! check_port ${AGY_RELAY_PORT} || [ ! -s "$tok_file" ]; then`,
+        '    echo "agy --hub failed to start" >&2',
+        '    tail -n 30 /tmp/af-agy-hub.log >&2 || true',
+        '    tail -n 20 /tmp/af-agy-hub-relay.log >&2 || true',
+        "    exit 1",
+        "  fi",
+        "fi",
+        'cat "$tok_file"',
+      ].join("\n");
+
+      const proc = await this.container.exec(["bash", "-lc", script]);
+      const output = await proc.output();
+      if (output.exitCode !== 0) {
+        const errText = new TextDecoder().decode(output.stderr).trim();
+        throw new Error(`failed to start agy --hub: ${errText || `exit ${output.exitCode}`}`);
+      }
+      token = new TextDecoder().decode(output.stdout).trim();
+      if (!token) {
+        throw new Error("agy --hub did not emit a session token");
+      }
+
+      const now = Date.now();
+      const s = await this.state();
+      this.hubEnsured = true;
+      await this.ctx.storage.put({
+        hubRunning: true,
+        ...(s.lastActivity ? {} : { lastActivity: now }),
+        ...(s.lastCodeActivity ? {} : { lastCodeActivity: now }),
+      });
+    });
+    await this.alarmBy(Date.now() + CHECK_INTERVAL_MS);
+    return token;
   }
 
   private async save(): Promise<void> {
@@ -674,7 +936,8 @@ export class DevSandbox extends DurableObject<Env> {
 
       const lastActivity = s.lastActivity ?? 0;
       const lastCodeActivity = s.lastCodeActivity ?? 0;
-      const activityAt = s.codeRunning ? Math.max(lastCodeActivity, lastActivity) : lastActivity;
+      const uiRunning = Boolean(s.codeRunning || s.hubRunning);
+      const activityAt = uiRunning ? Math.max(lastCodeActivity, lastActivity) : lastActivity;
       const savedAt = s.savedAt ?? 0;
       const changed = activityAt > savedAt;
       const checkpoint = !this.inUse(now) && changed && now - savedAt > CHECKPOINT_INTERVAL_MS;
@@ -697,7 +960,7 @@ export class DevSandbox extends DurableObject<Env> {
         await this.ctx.storage.delete("leaseUntil");
       }
 
-      const idleLimit = s.codeRunning ? codeIdleLimitMs(this.env.CODE_IDLE_MINUTES) : IDLE_LIMIT_MS;
+      const idleLimit = uiRunning ? codeIdleLimitMs(this.env.CODE_IDLE_MINUTES) : IDLE_LIMIT_MS;
       const idle = !this.inUse(now) && now - activityAt > idleLimit;
 
       if (idle) this.stopping = true;
@@ -722,12 +985,14 @@ export class DevSandbox extends DurableObject<Env> {
           this.closePtys("the sandbox stopped after inactivity");
           await container.destroy("idle");
           this.codeEnsured = false;
-          await this.ctx.storage.put({ parked: true, parkedReason: "idle", codeRunning: false });
+          this.hubEnsured = false;
+          await this.ctx.storage.put({ parked: true, parkedReason: "idle", codeRunning: false, hubRunning: false });
           await this.ctx.storage.delete("leaseUntil");
           console.log(
             JSON.stringify({
               event: "idle.stop",
               codeRunning: Boolean(s.codeRunning),
+              hubRunning: Boolean(s.hubRunning),
               idleMs: now - activityAt,
               idleLimit,
             }),
@@ -751,6 +1016,17 @@ export class DevSandbox extends DurableObject<Env> {
       if (existing !== key) await this.ctx.storage.put("sandboxKey", key);
     }
 
+    const userSubHeader = request.headers.get("X-Sandbox-User-Sub")?.trim();
+    if (userSubHeader && userSubHeader.length <= 256 && !/[\r\n\0]/.test(userSubHeader)) {
+      const existingSub = await this.ctx.storage.get<string>("userSub");
+      if (existingSub !== userSubHeader) {
+        await this.ctx.storage.put("userSub", userSubHeader);
+        if (this.ctx.container?.running) {
+          await this.registerKanbanIntercept();
+        }
+      }
+    }
+
     const emailHeader = request.headers.get("X-Sandbox-User-Email")?.trim().toLowerCase();
     if (emailHeader && EMAIL_RE.test(emailHeader)) {
       const existingEmail = await this.ctx.storage.get<string>("userEmail");
@@ -771,6 +1047,16 @@ export class DevSandbox extends DurableObject<Env> {
       }
     }
 
+    const agyAllowedHeader = request.headers.get("X-Sandbox-Antigravity-Allowed")?.trim();
+    if (agyAllowedHeader === "1" || agyAllowedHeader === "0") {
+      const allowed = agyAllowedHeader === "1";
+      const existingAllowed = await this.ctx.storage.get<boolean>("antigravityAllowed");
+      if (existingAllowed !== allowed) {
+        await this.ctx.storage.put("antigravityAllowed", allowed);
+        this.codeEnsured = false;
+      }
+    }
+
     const surface = request.headers.get("X-Sandbox-Surface");
     if (surface === "code") {
       try {
@@ -779,9 +1065,20 @@ export class DevSandbox extends DurableObject<Env> {
         return json({ error: err instanceof Error ? err.message : String(err) }, 500);
       }
     }
+    if (surface === "agy-hub") {
+      try {
+        return await this.proxyAgyHub(request);
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : String(err) }, 500);
+      }
+    }
 
     const { pathname } = new URL(request.url);
     try {
+      if (pathname === "/_internal/user-sub" && request.method === "GET") {
+        const userSub = await this.ctx.storage.get<string>("userSub");
+        return json({ userSub: userSub ?? null });
+      }
       if (pathname === "/exec" && request.method === "POST") return await this.exec(request);
       if (pathname === "/home" && request.method === "GET") return await this.home();
       if (pathname === "/status" && request.method === "GET") return await this.status();
@@ -792,6 +1089,8 @@ export class DevSandbox extends DurableObject<Env> {
       if (pathname === "/code/lease" && request.method === "POST") return await this.codeSetLease(request);
       if (pathname === "/code/stop" && request.method === "POST") return await this.codeStop();
       if (pathname === "/code/wake" && request.method === "POST") return await this.codeWake();
+      if (pathname === "/agy/wake" && request.method === "POST") return await this.agyWake();
+      if (pathname === "/agy/activity" && request.method === "POST") return await this.codeActivity(request);
       return json({ error: "not found" }, 404);
     } catch (err) {
       return json({ error: err instanceof Error ? err.message : String(err) }, 500);
@@ -846,10 +1145,58 @@ export class DevSandbox extends DurableObject<Env> {
     return json({ ok: true, last_activity: activityAt });
   }
 
+  private async proxyAgyHub(request: Request): Promise<Response> {
+    const running = this.ctx.container?.running ?? false;
+    const s = await this.state();
+    const blocked = wakeBlockReason(running, Boolean(s.parked), request.headers.get("X-Sandbox-May-Start"));
+    if (blocked) {
+      return json(
+        {
+          state: blocked,
+          ...(blocked === "parked" ? { reason: s.parkedReason ?? "idle" } : {}),
+        },
+        503,
+      );
+    }
+    if (!s.hubRunning || !this.hubEnsured) {
+      return json({ state: "asleep" }, 503);
+    }
+    const upstreamUrl = new URL(request.url);
+    if (upstreamUrl.protocol === "https:") {
+      upstreamUrl.protocol = "http:";
+    }
+    try {
+      return await this.container.getTcpPort(AGY_RELAY_PORT).fetch(new Request(upstreamUrl.toString(), request));
+    } catch (err) {
+      this.hubEnsured = false;
+      throw err;
+    }
+  }
+
+  private async agyWake(): Promise<Response> {
+    const now = Date.now();
+    await this.ctx.storage.delete("parked");
+    await this.ctx.storage.delete("parkedReason");
+    const token = await this.ensureAgyHub();
+    await this.ctx.storage.put({ lastActivity: now, lastCodeActivity: now });
+    const s = await this.state();
+    return Response.json(
+      {
+        ok: true,
+        running: this.ctx.container?.running ?? false,
+        hub_running: Boolean(s.hubRunning),
+        parked: false,
+        hubUrl: `/agy-hub/#t=${token}`,
+        lease: this.currentLeaseView(s, now),
+      },
+      { status: 200, headers: { "cache-control": "no-store" } },
+    );
+  }
+
   private currentLeaseView(s: State, now = Date.now()) {
-    const codeActive = Boolean(this.ctx.container?.running && s.codeRunning);
-    const idleLimit = codeActive ? codeIdleLimitMs(this.env.CODE_IDLE_MINUTES) : IDLE_LIMIT_MS;
-    const idleAnchor = codeActive
+    const uiActive = Boolean(this.ctx.container?.running && (s.codeRunning || s.hubRunning));
+    const idleLimit = uiActive ? codeIdleLimitMs(this.env.CODE_IDLE_MINUTES) : IDLE_LIMIT_MS;
+    const idleAnchor = uiActive
       ? Math.max(s.lastCodeActivity ?? 0, s.lastActivity ?? 0)
       : (s.lastActivity ?? 0);
     return leaseView({ leaseUntil: s.leaseUntil, lastTapAt: s.lastTapAt }, idleAnchor, idleLimit, now);
@@ -857,9 +1204,11 @@ export class DevSandbox extends DurableObject<Env> {
 
   private async codeGetLease(): Promise<Response> {
     const s = await this.state();
+    const running = Boolean(this.ctx.container?.running);
     return json({
       lease: this.currentLeaseView(s),
-      code_running: Boolean(this.ctx.container?.running && s.codeRunning),
+      code_running: Boolean(running && s.codeRunning),
+      hub_running: Boolean(running && s.hubRunning),
       parked: Boolean(s.parked),
     });
   }
@@ -899,7 +1248,8 @@ export class DevSandbox extends DurableObject<Env> {
           await this.container.destroy("user-stop");
         }
         this.codeEnsured = false;
-        await this.ctx.storage.put({ parked: true, parkedReason: "user-stop", codeRunning: false });
+        this.hubEnsured = false;
+        await this.ctx.storage.put({ parked: true, parkedReason: "user-stop", codeRunning: false, hubRunning: false });
         await this.ctx.storage.delete("leaseUntil");
         await this.ctx.storage.delete("keepaliveUntil");
         await this.scheduleKeepalive();
@@ -1091,6 +1441,7 @@ export class DevSandbox extends DurableObject<Env> {
     return json({
       running,
       code_running: Boolean(running && s.codeRunning),
+      hub_running: Boolean(running && s.hubRunning),
       parked: Boolean(s.parked),
       parked_reason: s.parked ? (s.parkedReason ?? "idle") : null,
       lease: this.currentLeaseView(s),
@@ -1102,7 +1453,7 @@ export class DevSandbox extends DurableObject<Env> {
       last_code_activity: s.lastCodeActivity ?? null,
       busy: this.busy > 0,
       stopping: this.stopping,
-      idle_limit_ms: running && s.codeRunning ? codeIdleLimitMs(this.env.CODE_IDLE_MINUTES) : IDLE_LIMIT_MS,
+      idle_limit_ms: running && (s.codeRunning || s.hubRunning) ? codeIdleLimitMs(this.env.CODE_IDLE_MINUTES) : IDLE_LIMIT_MS,
       saved_at: s.savedAt ?? null,
       next_alarm: await this.ctx.storage.getAlarm(),
       shells: this.ptys.size,
@@ -1116,6 +1467,7 @@ export class DevSandbox extends DurableObject<Env> {
       this.closePtys("the sandbox was reset");
       if (this.container.running) await this.container.destroy("reset");
       this.codeEnsured = false;
+      this.hubEnsured = false;
       await this.ctx.storage.deleteAll();
       await this.ctx.storage.deleteAlarm();
     });

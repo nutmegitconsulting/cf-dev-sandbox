@@ -9,9 +9,9 @@ const DAY = 24 * HOUR;
 
 /** How often a running sandbox is checked. */
 export const CHECK_INTERVAL_MS = MINUTE;
-/** A headless sandbox with no command for this long is saved and stopped. */
-export const IDLE_LIMIT_MS = 10 * MINUTE;
-/** A sandbox running VS Code with no real input for this long is saved and stopped. */
+/** A headless sandbox with no command for this long is saved and stopped (60m minimum). */
+export const IDLE_LIMIT_MS = 60 * MINUTE;
+/** A sandbox running VS Code or agy --hub with no real input for this long is saved and stopped. */
 export const CODE_IDLE_LIMIT_MS = 60 * MINUTE;
 /** Warn in the status bar when this much time remains before a lease or idle stop. */
 export const LEASE_WARNING_MS = 10 * MINUTE;
@@ -136,11 +136,11 @@ export interface LeaseView {
   due: boolean;
 }
 
-/** Parses CODE_IDLE_MINUTES env var, falling back to CODE_IDLE_LIMIT_MS (60m). */
+/** Parses CODE_IDLE_MINUTES env var with a 60m minimum (CODE_IDLE_LIMIT_MS). */
 export function codeIdleLimitMs(value: string | undefined): number {
   if (value === undefined || value.trim() === "") return CODE_IDLE_LIMIT_MS;
   const minutes = Number(value);
-  return Number.isFinite(minutes) && minutes > 0 ? minutes * MINUTE : CODE_IDLE_LIMIT_MS;
+  return Number.isFinite(minutes) && minutes > 0 ? Math.max(CODE_IDLE_LIMIT_MS, minutes * MINUTE) : CODE_IDLE_LIMIT_MS;
 }
 
 /** Accepts integer hours 1..10 only. Anything else is refused. */
