@@ -34,7 +34,7 @@ Hermes Agent ── plugin ──HTTP──▶ Worker ──▶ Durable Object "
 - **Files persist through Container snapshots.** When a sandbox goes idle the whole container disk is
   snapshotted and the instance is stopped. The next request starts a new instance from that snapshot.
   Processes do not survive a stop; files do.
-- **Nothing secret goes in.** The plugin forwards no environment variables into the sandbox, so commands an
+- **Nothing secret goes in** from Agent Flare (no API keys or `MASTER_KEY` are forwarded into the sandbox). Note: signing into `Google.google-antigravity` in `code-server` or `agy --hub` stores that user's own Google OAuth token at `~/.gemini/antigravity-cli/antigravity-oauth-token` inside their isolated per-user sandbox snapshot.
   agent writes there can't read the agent's credentials.
 
 ## What's in the repository

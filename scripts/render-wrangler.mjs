@@ -15,12 +15,17 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const SLOT = "// LOCAL_INFERENCE_VPC_SLOT";
-const AI_PROXY_SLOT = "// AI_PROXY_SERVICE_SLOT";
+const SERVICES_SLOT = "// SERVICES_SLOT";
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const WORKER_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
 const DIGEST_IMAGE_RE = /^registry\.cloudflare\.com\/[a-f0-9]{32}\/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*@sha256:[a-f0-9]{64}$/;
 const DOCKERFILE_IMAGE_RE = /"images"\s*:\s*\{\s*"sandbox"\s*:\s*\{\s*"dockerfile"\s*:\s*"\.\/Dockerfile"\s*\}\s*\}/;
+
+function isForbiddenSyntheticHostname(host) {
+  const lower = host.toLowerCase();
+  return lower.endsWith(".internal") || lower.endsWith(".local");
+}
 
 export function renderWranglerConfig(
   templateText,
@@ -29,6 +34,8 @@ export function renderWranglerConfig(
   aiProxyHostname = "",
   sandboxImage = "",
   codeHostname = "",
+  agentFlareWorker = "",
+  hermesKanbanHostname = "",
 ) {
   if (!templateText.includes(SLOT)) {
     throw new Error(`template does not contain ${SLOT}`);
@@ -45,16 +52,26 @@ export function renderWranglerConfig(
     out = out.replace(SLOT, block);
   }
 
-  if (out.includes(AI_PROXY_SLOT)) {
+  if (out.includes(SERVICES_SLOT)) {
+    const services = [];
     const proxyName = (aiProxyWorker ?? "").trim();
-    if (!proxyName) {
-      out = out.replace(new RegExp(`^[ \\t]*${AI_PROXY_SLOT}\\r?\\n`, "m"), "");
-    } else {
+    if (proxyName) {
       if (!WORKER_RE.test(proxyName)) {
         throw new Error(`AI_PROXY worker name "${proxyName}" is invalid`);
       }
-      const block = `"services": [{ "binding": "AI_PROXY", "service": "${proxyName}" }],`;
-      out = out.replace(AI_PROXY_SLOT, block);
+      services.push({ binding: "AI_PROXY", service: proxyName });
+    }
+    const afName = (agentFlareWorker ?? "").trim();
+    if (afName) {
+      if (!WORKER_RE.test(afName)) {
+        throw new Error(`AGENT_FLARE worker name "${afName}" is invalid`);
+      }
+      services.push({ binding: "AGENT_FLARE", service: afName, entrypoint: "KanbanGateway" });
+    }
+    if (services.length === 0) {
+      out = out.replace(new RegExp(`^[ \\t]*${SERVICES_SLOT}\\r?\\n`, "m"), "");
+    } else {
+      out = out.replace(SERVICES_SLOT, `"services": ${JSON.stringify(services)},`);
     }
   }
 
@@ -64,6 +81,21 @@ export function renderWranglerConfig(
       throw new Error(`AI_PROXY_HOSTNAME "${host}" is invalid`);
     }
     out = out.replace(/"AI_PROXY_HOSTNAME":\s*"[^"]*"/, `"AI_PROXY_HOSTNAME": "${host}"`);
+  }
+
+  const kanbanHost = (hermesKanbanHostname ?? "").trim();
+  if (kanbanHost) {
+    if (!HOSTNAME_RE.test(kanbanHost) || isForbiddenSyntheticHostname(kanbanHost)) {
+      throw new Error(`HERMES_KANBAN_HOSTNAME "${kanbanHost}" is invalid (must be a public-TLD hostname)`);
+    }
+    if (/"HERMES_KANBAN_HOSTNAME"\s*:/.test(out)) {
+      out = out.replace(/"HERMES_KANBAN_HOSTNAME":\s*"[^"]*"/, `"HERMES_KANBAN_HOSTNAME": "${kanbanHost}"`);
+    } else {
+      out = out.replace(
+        /("AI_PROXY_HOSTNAME":\s*"[^"]*")/,
+        `$1,\n    "HERMES_KANBAN_HOSTNAME": "${kanbanHost}"`,
+      );
+    }
   }
 
   const codeHost = (codeHostname ?? "").trim();
@@ -121,6 +153,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     const aiProxyHostname = process.env.AF_AI_PROXY_HOSTNAME || process.env.AI_PROXY_HOSTNAME || "";
     const sandboxImage = process.env.AF_IMAGE || process.env.SANDBOX_IMAGE || "";
     const codeHostname = process.env.AF_CODE_HOSTNAME || process.env.CODE_HOSTNAME || "";
+    const agentFlareWorker = process.env.AF_AGENT_FLARE_WORKER || process.env.AGENT_FLARE_WORKER || "";
+    const hermesKanbanHostname = process.env.AF_HERMES_KANBAN_HOSTNAME || process.env.HERMES_KANBAN_HOSTNAME || "";
     const rendered = renderWranglerConfig(
       readFileSync(input, "utf8"),
       serviceId,
@@ -128,10 +162,12 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
       aiProxyHostname,
       sandboxImage,
       codeHostname,
+      agentFlareWorker,
+      hermesKanbanHostname,
     );
     writeFileSync(output, rendered);
     console.log(
-      `wrote ${output} from ${input}${serviceId.trim() ? " (with LOCAL_INFERENCE)" : " (without LOCAL_INFERENCE)"}${aiProxyWorker.trim() ? " (with AI_PROXY)" : ""}${sandboxImage.trim() ? " (with pinned image)" : ""}${codeHostname.trim() ? " (with CODE_HOSTNAME)" : ""}`,
+      `wrote ${output} from ${input}${serviceId.trim() ? " (with LOCAL_INFERENCE)" : " (without LOCAL_INFERENCE)"}${aiProxyWorker.trim() ? " (with AI_PROXY)" : ""}${agentFlareWorker.trim() ? " (with AGENT_FLARE)" : ""}${sandboxImage.trim() ? " (with pinned image)" : ""}${codeHostname.trim() ? " (with CODE_HOSTNAME)" : ""}${hermesKanbanHostname.trim() ? " (with HERMES_KANBAN_HOSTNAME)" : ""}`,
     );
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));

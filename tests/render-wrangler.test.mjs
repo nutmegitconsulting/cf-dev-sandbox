@@ -31,9 +31,10 @@ describe("renderWranglerConfig", () => {
       expect(parsed.services).toBeUndefined();
       expect(parsed.vars.CODE_IDLE_MINUTES).toBe("60");
       expect(parsed.vars.AI_PROXY_HOSTNAME).toBe("cf-aig-proxy.dev");
+      expect(parsed.vars.HERMES_KANBAN_HOSTNAME).toBe("hermes-kanban.dev");
       expect(parsed.containers[0].images.sandbox).toEqual({ dockerfile: "./Dockerfile" });
       expect(rendered).not.toContain("LOCAL_INFERENCE_VPC_SLOT");
-      expect(rendered).not.toContain("AI_PROXY_SERVICE_SLOT");
+      expect(rendered).not.toContain("SERVICES_SLOT");
     });
 
     it(`injects AI_PROXY service binding and custom AI_PROXY_HOSTNAME into ${file} when set`, () => {
@@ -43,6 +44,27 @@ describe("renderWranglerConfig", () => {
 
       expect(parsed.services).toEqual([{ binding: "AI_PROXY", service: "cf-ai-proxy" }]);
       expect(parsed.vars.AI_PROXY_HOSTNAME).toBe("ai.custom.dev");
+    });
+
+    it(`combines AI_PROXY and AGENT_FLARE (KanbanGateway) into one services array in ${file}`, () => {
+      const template = readFileSync(file, "utf8");
+      const rendered = renderWranglerConfig(
+        template,
+        "",
+        "cf-ai-proxy",
+        "",
+        "",
+        "",
+        "agent-flare-dev",
+        "kanban.custom.dev",
+      );
+      const parsed = JSON.parse(stripJsoncComments(rendered));
+
+      expect(parsed.services).toEqual([
+        { binding: "AI_PROXY", service: "cf-ai-proxy" },
+        { binding: "AGENT_FLARE", service: "agent-flare-dev", entrypoint: "KanbanGateway" },
+      ]);
+      expect(parsed.vars.HERMES_KANBAN_HOSTNAME).toBe("kanban.custom.dev");
     });
 
     it(`replaces images.sandbox dockerfile with digest-pinned registry image in ${file}`, () => {
@@ -72,6 +94,9 @@ describe("renderWranglerConfig", () => {
     const template = readFileSync("wrangler.jsonc", "utf8");
     expect(() => renderWranglerConfig(template, "", "BAD_WORKER")).toThrow(/invalid/);
     expect(() => renderWranglerConfig(template, "", "", "not a host")).toThrow(/invalid/);
+    expect(() => renderWranglerConfig(template, "", "", "", "", "", "BAD_AF")).toThrow(/invalid/);
+    expect(() => renderWranglerConfig(template, "", "", "", "", "", "", "hermes-kanban.internal")).toThrow(/public-TLD/);
+    expect(() => renderWranglerConfig(template, "", "", "", "", "", "", "hermes-kanban.local")).toThrow(/public-TLD/);
   });
 
   it("rejects tag-only or non-Cloudflare registry image refs", () => {
