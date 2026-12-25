@@ -38,7 +38,7 @@
     "ENABLE_INTERNET": "true",
     // lite, basic, standard-1 ... standard-4
     "SANDBOX_INSTANCE": "standard-3",
-    // Idle timeout in minutes when VS Code is active (headless remains 10m).
+    // Idle timeout in minutes when VS Code or agy --hub is active (60m minimum across all modes).
     "CODE_IDLE_MINUTES": "60",
     // Intercepted HTTPS hostname for the private curated AI proxy (no public DNS required).
     "AI_PROXY_HOSTNAME": "cf-aig-proxy.dev",
