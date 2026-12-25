@@ -70,5 +70,25 @@ RUN mkdir -p /opt/code-server /root/.local/share/code-server/User/globalStorage 
          --install-extension "${ANTIGRAVITY_EXT_ID}" \
     && printf 'export OPENAI_BASE_URL="https://${AI_PROXY_HOSTNAME:-cf-aig-proxy.dev}/v1"\nexport OPENAI_API_KEY=sandbox-proxy\n' > /etc/profile.d/ai-proxy.sh
 COPY vscode-ext/af-sandbox-ttl /opt/code-server/lib/vscode/extensions/af-sandbox-ttl
+
+# Pinned Antigravity CLI (shared by `agy --hub` and Google.google-antigravity in code-server).
+# Bump AGY_VERSION, AGY_TARBALL_URL, and AGY_TARBALL_SHA512 together when updating.
+ARG AGY_VERSION=1.6.4
+ARG AGY_TARBALL_URL=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-x64/cli_linux_x64.tar.gz
+ARG AGY_TARBALL_SHA512=ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272
+RUN (trap 'rm -rf /tmp/agy.tar.gz /tmp/agy-extract' EXIT; \
+     mkdir -p /tmp/agy-extract /usr/local/lib/af-hub /root/.gemini/config/skills/hermes-kanban/references \
+     && curl -fsSL -o /tmp/agy.tar.gz "${AGY_TARBALL_URL}" \
+     && printf '%s  /tmp/agy.tar.gz\n' "${AGY_TARBALL_SHA512}" | sha512sum -c - \
+     && tar -xzf /tmp/agy.tar.gz -C /tmp/agy-extract \
+     && install -m 0755 /tmp/agy-extract/antigravity /usr/local/bin/agy \
+     && printf '%s\n' "${AGY_VERSION}" > /usr/local/bin/.af-agy-version) \
+    && /usr/local/bin/agy --version
+
+COPY --chmod=0755 container/af-agy-hub-relay.mjs /usr/local/lib/af-hub/af-agy-hub-relay.mjs
+COPY --chmod=0755 container/af-hermes-kanban-mcp.mjs /usr/local/lib/af-hub/af-hermes-kanban-mcp.mjs
+COPY container/skills/hermes-kanban /root/.gemini/config/skills/hermes-kanban
+RUN node -e 'const fs=require("fs"),p="/root/.gemini/config/mcp_config.json";let cfg={};try{const raw=fs.readFileSync(p,"utf8").trim();if(raw)cfg=JSON.parse(raw);}catch{}if(!cfg.mcpServers||typeof cfg.mcpServers!=="object")cfg.mcpServers={};cfg.mcpServers["hermes-kanban"]={command:"node",args:["/usr/local/lib/af-hub/af-hermes-kanban-mcp.mjs"]};fs.mkdirSync("/root/.gemini/config",{recursive:true});fs.writeFileSync(p,JSON.stringify(cfg,null,2)+"\n");'
+
 WORKDIR /root
 CMD ["sleep", "infinity"]

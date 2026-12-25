@@ -16,7 +16,13 @@ vi.mock("cloudflare:workers", () => {
   return { DurableObject: MockDurableObject, WorkerEntrypoint: MockWorkerEntrypoint };
 });
 
-import { AiProxyGateway, CODE_SERVER_TARBALL_SHA256, DevSandbox, SandboxControlGateway } from "../src/index";
+import {
+  AiProxyGateway,
+  CODE_SERVER_TARBALL_SHA256,
+  DevSandbox,
+  KanbanProxyGateway,
+  SandboxControlGateway,
+} from "../src/index";
 import { TTL_EXT_JS_B64, TTL_EXT_PACKAGE_JSON_B64, TTL_EXT_VERSION } from "../src/ttl-extension";
 
 
@@ -29,8 +35,11 @@ function fakeSandbox(options: {
   initialStorage?: Record<string, unknown>;
   withAiProxy?: boolean;
   aiProxyHostname?: string;
+  withAgentFlare?: boolean;
+  hermesKanbanHostname?: string;
   execExitCode?: number;
   execStderr?: string;
+  execStdout?: string;
 }) {
   const calls: Array<{ addr: string; binding: Fetcher; https?: boolean }> = [];
   const events: string[] = [];
@@ -63,7 +72,7 @@ function fakeSandbox(options: {
         exitCode: Promise.resolve(options.execExitCode ?? 0),
         output: async () => ({
           exitCode: options.execExitCode ?? 0,
-          stdout: new Uint8Array(),
+          stdout: new TextEncoder().encode(options.execStdout ?? ""),
           stderr: new TextEncoder().encode(options.execStderr ?? ""),
         }),
       };
@@ -88,17 +97,22 @@ function fakeSandbox(options: {
 
   let blocked: Promise<unknown> | undefined;
   const aiProxyFetch = vi.fn(async () => new Response("ok"));
+  const agentFlareFetch = vi.fn(async () => new Response("ok"));
   const env: {
     DEV_SANDBOX: DurableObjectNamespace<DevSandbox>;
     LOCAL_INFERENCE?: Fetcher;
     AI_PROXY?: Fetcher;
     AI_PROXY_HOSTNAME?: string;
+    AGENT_FLARE?: Fetcher;
+    HERMES_KANBAN_HOSTNAME?: string;
     CODE_IDLE_MINUTES?: string;
   } = {
     DEV_SANDBOX: {} as DurableObjectNamespace<DevSandbox>,
     LOCAL_INFERENCE: { fetch: vi.fn() } as unknown as Fetcher,
     ...(options.withAiProxy ? { AI_PROXY: { fetch: aiProxyFetch } as unknown as Fetcher } : {}),
     ...(options.aiProxyHostname ? { AI_PROXY_HOSTNAME: options.aiProxyHostname } : {}),
+    ...(options.withAgentFlare ? { AGENT_FLARE: { fetch: agentFlareFetch } as unknown as Fetcher } : {}),
+    ...(options.hermesKanbanHostname ? { HERMES_KANBAN_HOSTNAME: options.hermesKanbanHostname } : {}),
   };
 
   const ctx = {
@@ -137,6 +151,11 @@ function fakeSandbox(options: {
       AiProxyGateway: vi.fn(({ props }: { props: { sub: string } }) => ({
         __gatewaySub: props.sub,
         fetch: aiProxyFetch,
+      })),
+      KanbanProxyGateway: vi.fn(({ props }: { props: { sandboxKey: string; userSub?: string } }) => ({
+        __kanbanSandboxKey: props.sandboxKey,
+        __kanbanUserSub: props.userSub,
+        fetch: agentFlareFetch,
       })),
       SandboxControlGateway: vi.fn(({ props }: { props: { sandboxKey: string } }) => ({
         __sandboxKey: props.sandboxKey,
@@ -435,7 +454,7 @@ describe("code-server lazy-start, root proxy, and parked gate", () => {
   });
 
   it("wakes asleep sandbox on document load (mayStart=1), runs code-server start script with upgrade & model sync, and proxies to port 3000", async () => {
-    const fake = fakeSandbox({ running: false });
+    const fake = fakeSandbox({ running: false, initialStorage: { antigravityAllowed: true } });
     const res = await fake.sandbox.fetch(
       new Request("https://sandbox/?folder=/workspace", {
         headers: {
@@ -761,5 +780,178 @@ describe("path-based proxy env and X-AF-User-Label", () => {
     expect(codeStartScript).toContain('code_has_env_prefix "VSCODE_PROXY_URI="');
     expect(codeStartScript).toContain('export AGY_ALLOWED_DOMAINS="code-dev.hermes-test.app"');
     expect(codeStartScript).toContain("code_has_env");
+  });
+});
+
+describe("agy --hub & Kanban outbound intercept", () => {
+  it("persists X-Sandbox-User-Sub and registers interceptOutboundHttps(hermes-kanban.dev) before start and on DO restart", async () => {
+    const fake = fakeSandbox({
+      running: false,
+      withAgentFlare: true,
+      initialStorage: { sandboxKey: "af-user-1", userSub: "User-1" },
+    });
+    await fake.sandbox.fetch(
+      new Request("https://sandbox/status", {
+        headers: {
+          "X-Sandbox-Key": "af-user-1",
+          "X-Sandbox-User-Sub": "User-1",
+        },
+      }),
+    );
+    expect(fake.storageMap.get("userSub")).toBe("User-1");
+
+    await fake.sandbox.fetch(new Request("https://sandbox/home"));
+    const interceptIdx = fake.events.indexOf("interceptHttps:hermes-kanban.dev");
+    const startIdx = fake.events.indexOf("container.start");
+    expect(interceptIdx).toBeGreaterThanOrEqual(0);
+    expect(startIdx).toBeGreaterThan(interceptIdx);
+
+    const restartFake = fakeSandbox({
+      running: true,
+      withAgentFlare: true,
+      initialStorage: { sandboxKey: "af-user-1", userSub: "User-1" },
+    });
+    await restartFake.getBlocked();
+    expect(restartFake.events).toContain("interceptHttps:hermes-kanban.dev");
+  });
+
+  it("KanbanProxyGateway strips untrusted headers, stamps X-AF-User-Sub, and falls back to DO lookup", async () => {
+    let seenReq: Request | undefined;
+    const gw = new KanbanProxyGateway(
+      { props: { sandboxKey: "af-u1" } } as unknown as ExecutionContext<{ sandboxKey: string; userSub?: string }>,
+      {
+        AGENT_FLARE: {
+          fetch: vi.fn(async (req: Request) => {
+            seenReq = req;
+            return Response.json({ ok: true });
+          }),
+        } as unknown as Fetcher,
+        DEV_SANDBOX: {
+          getByName: () => ({
+            fetch: vi.fn(async () => Response.json({ userSub: "User-From-DO" })),
+          }),
+        } as unknown as DurableObjectNamespace<DevSandbox>,
+      } as never,
+    );
+
+    const res = await gw.fetch(
+      new Request("https://hermes-kanban.dev/api/plugins/kanban/board", {
+        headers: {
+          "X-AF-User-Sub": "spoof",
+          "X-Sandbox-Key": "spoof",
+          "CF-Access-Jwt-Assertion": "bad",
+          Authorization: "Bearer bad",
+          Cookie: "a=b",
+        },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(seenReq!.headers.get("X-AF-User-Sub")).toBe("User-From-DO");
+    expect(seenReq!.headers.get("X-Sandbox-Key")).toBeNull();
+    expect(seenReq!.headers.get("CF-Access-Jwt-Assertion")).toBeNull();
+    expect(seenReq!.headers.get("Authorization")).toBeNull();
+    expect(seenReq!.headers.get("Cookie")).toBeNull();
+  });
+
+  it("wakes agy --hub via /agy/wake (no-store), gates agy-hub surface with wakeBlockReason, and applies 60m timer for hubRunning", async () => {
+    const fake = fakeSandbox({
+      running: false,
+      withAgentFlare: true,
+      execStdout: "tok-abc-123\n",
+      initialStorage: { sandboxKey: "af-u1", userSub: "User-1" },
+    });
+
+    // Asleep + may-start=0 blocks agy-hub proxy
+    const blockedRes = await fake.sandbox.fetch(
+      new Request("https://agents.example.com/", {
+        headers: { "X-Sandbox-Surface": "agy-hub", "X-Sandbox-May-Start": "0" },
+      }),
+    );
+    expect(blockedRes.status).toBe(503);
+
+    // Explicit POST /agy/wake starts hub and returns no-store hubUrl
+    const wakeRes = await fake.sandbox.fetch(
+      new Request("https://sandbox/agy/wake", { method: "POST" }),
+    );
+    expect(wakeRes.status).toBe(200);
+    expect(wakeRes.headers.get("cache-control")).toBe("no-store");
+    const wakeBody = (await wakeRes.json()) as { ok: boolean; hub_running: boolean; hubUrl: string };
+    expect(wakeBody.ok).toBe(true);
+    expect(wakeBody.hub_running).toBe(true);
+    expect(wakeBody.hubUrl).toBe("/agy-hub/#t=tok-abc-123");
+    expect(fake.storageMap.get("hubRunning")).toBe(true);
+
+    // Once running + hubEnsured, agy-hub routes to port 4401
+    const proxyRes = await fake.sandbox.fetch(
+      new Request("https://agents.example.com/", {
+        headers: { "X-Sandbox-Surface": "agy-hub", "X-Sandbox-May-Start": "0" },
+      }),
+    );
+    expect(proxyRes.status).toBe(200);
+    expect(fake.container.getTcpPort).toHaveBeenCalledWith(4401);
+
+    // /status reports hub_running and 60m idle limit
+    const st = (await (await fake.sandbox.fetch(new Request("https://sandbox/status"))).json()) as {
+      hub_running: boolean;
+      idle_limit_ms: number;
+    };
+    expect(st.hub_running).toBe(true);
+    expect(st.idle_limit_ms).toBe(60 * 60_000);
+
+    // 30m idle does NOT stop hubRunning (limit is 60m)
+    const now = Date.now();
+    fake.storageMap.set("lastActivity", now - 30 * 60_000);
+    fake.storageMap.set("lastCodeActivity", now - 30 * 60_000);
+    fake.storageMap.set("savedAt", now - 35 * 60_000);
+    await fake.sandbox.alarm();
+    expect(fake.container.destroy).not.toHaveBeenCalled();
+
+    // 70m idle DOES stop and reset hubRunning
+    fake.storageMap.set("lastActivity", now - 70 * 60_000);
+    fake.storageMap.set("lastCodeActivity", now - 70 * 60_000);
+    await fake.sandbox.alarm();
+    expect(fake.container.destroy).toHaveBeenCalledWith("idle");
+    expect(fake.storageMap.get("hubRunning")).toBe(false);
+  });
+
+  it("persists X-Sandbox-Antigravity-Allowed, invalidates codeEnsured on change, and toggles google.google-antigravity in ensureCodeServer()", async () => {
+    const fake = fakeSandbox({ running: true, initialStorage: { codeRunning: true } });
+
+    // Default-deny when header absent/0: skips --install-extension and passes "0" to state.vscdb scripts
+    await fake.sandbox.fetch(
+      new Request("https://code-dev.hermes-test.app/?folder=/workspace", {
+        headers: {
+          "X-Sandbox-Surface": "code",
+          "X-Sandbox-May-Start": "1",
+          "X-Sandbox-Antigravity-Allowed": "0",
+        },
+      }),
+    );
+    expect(fake.storageMap.get("antigravityAllowed")).toBe(false);
+    const scriptDenied =
+      fake.execCalls.find((argv) => (argv[2] ?? "").includes("/opt/code-server/bin/code-server"))?.[2] ?? "";
+    expect(scriptDenied).not.toContain('--install-extension "Google.google-antigravity"');
+    expect(scriptDenied).toContain('"$state_db" "0"');
+    expect(scriptDenied).toContain('filtered.append({"id": "google.google-antigravity"})');
+
+    // Flip to allowed: invalidates codeEnsured, re-runs script with --install-extension and "1"
+    const beforeAllowExecs = fake.execCalls.length;
+    await fake.sandbox.fetch(
+      new Request("https://code-dev.hermes-test.app/?folder=/workspace", {
+        headers: {
+          "X-Sandbox-Surface": "code",
+          "X-Sandbox-May-Start": "1",
+          "X-Sandbox-Antigravity-Allowed": "1",
+        },
+      }),
+    );
+    expect(fake.storageMap.get("antigravityAllowed")).toBe(true);
+    expect(fake.execCalls.length).toBeGreaterThan(beforeAllowExecs);
+    const scriptAllowed =
+      fake.execCalls
+        .slice(beforeAllowExecs)
+        .find((argv) => (argv[2] ?? "").includes("/opt/code-server/bin/code-server"))?.[2] ?? "";
+    expect(scriptAllowed).toContain('--install-extension "Google.google-antigravity"');
+    expect(scriptAllowed).toContain('"$state_db" "1"');
   });
 });

@@ -102,11 +102,12 @@ describe("interactive shell", () => {
 });
 
 describe("code TTL, leases, and parked wake gate", () => {
-  it("keeps headless idle at 10m and VS Code idle at 60m by default", () => {
-    expect(IDLE_LIMIT_MS).toBe(10 * 60_000);
+  it("enforces a 60m minimum idle timeout for both headless and UI modes", () => {
+    expect(IDLE_LIMIT_MS).toBe(60 * 60_000);
     expect(CODE_IDLE_LIMIT_MS).toBe(60 * 60_000);
     expect(codeIdleLimitMs(undefined)).toBe(60 * 60_000);
-    expect(codeIdleLimitMs("30")).toBe(30 * 60_000);
+    expect(codeIdleLimitMs("30")).toBe(60 * 60_000);
+    expect(codeIdleLimitMs("90")).toBe(90 * 60_000);
     expect(codeIdleLimitMs("0")).toBe(60 * 60_000);
     expect(codeIdleLimitMs("bad")).toBe(60 * 60_000);
   });
