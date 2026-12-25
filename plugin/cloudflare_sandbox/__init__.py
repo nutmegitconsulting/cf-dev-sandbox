@@ -152,13 +152,30 @@ _GET_CHUNK = 512 * 1024
 _PUT_CHUNK = 4 * 1024 * 1024
 
 
+def _load_sync_entry_cls():
+    """Return Hermes' ``SyncEntry`` record class when available (v1.0.8+ / commit edc2a8b273+),
+    else ``None`` for older releases whose ``FileSyncManager`` expects 2-tuples."""
+    for module_name in ("terminal_backends.file_sync", "tools.environments.file_sync"):
+        try:
+            module = __import__(module_name, fromlist=("SyncEntry",))
+            cls = getattr(module, "SyncEntry", None)
+            if cls is not None:
+                return cls
+        except ImportError:
+            continue
+    return None
+
+
 def _sync_files() -> list:
-    """(host_path, sandbox_path) for what the agent must be able to read where its commands run: files
+    """Sync entries for what the agent must be able to read where its commands run: files
     the user attached or Hermes generated (``cache/``), and skills. Credential files are left out: the
     sandbox never holds secrets."""
     from tools.credential_files import iter_cache_files, iter_skills_files
-    return [(entry["host_path"], entry["container_path"])
-            for entry in (*iter_skills_files(container_base=_SYNC_BASE), *iter_cache_files(container_base=_SYNC_BASE))]
+    entry_cls = _load_sync_entry_cls()
+    raw = (*iter_skills_files(container_base=_SYNC_BASE), *iter_cache_files(container_base=_SYNC_BASE))
+    if entry_cls is None:
+        return [(entry["host_path"], entry["container_path"]) for entry in raw]
+    return [entry_cls(entry["host_path"], entry["container_path"], entry.get("skill_path")) for entry in raw]
 
 
 # --- One workspace, named two ways ------------------------------------------------------------
@@ -283,7 +300,7 @@ class CloudflareSandboxEnvironment(BaseEnvironment):
             from tools.environments.file_sync import FileSyncManager
             self._sync_manager = FileSyncManager(
                 get_files_fn=_sync_files, upload_fn=self._upload, delete_fn=self._delete,
-                bulk_upload_fn=self._bulk_upload)
+                sync_interval=0.0, bulk_upload_fn=self._bulk_upload)
         except Exception as exc:
             logger.warning("cloudflare_sandbox: file sync is off (%s)", exc)
         self._sync(force=True)
@@ -420,7 +437,7 @@ class CloudflareSandboxEnvironment(BaseEnvironment):
             logger.warning("cloudflare_sandbox: file sync failed, will retry (%s)", exc)
 
     def _before_execute(self) -> None:
-        self._sync()  # rate-limited by the manager
+        self._sync()  # sync_interval=0.0 checks stat keys on every command; no HTTP when unchanged
 
     def _resolve_home(self) -> str:
         try:
