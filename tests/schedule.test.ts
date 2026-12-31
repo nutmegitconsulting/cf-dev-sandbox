@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  CHECKPOINT_INTERVAL_MS,
+  CHECKPOINT_MAX_DEFER_MS,
   CODE_IDLE_LIMIT_MS,
   IDLE_LIMIT_MS,
   KEEPALIVE_AFTER_DAYS,
   LEASE_WARNING_MS,
+  UI_ACTIVE_DEFER_MS,
   clampTimeout,
   codeIdleLimitMs,
   decodeCapped,
@@ -15,6 +18,7 @@ import {
   ptyCwd,
   ptySize,
   sameSecret,
+  shouldCheckpoint,
   validKey,
   wakeBlockReason,
 } from "../src/schedule";
@@ -163,5 +167,31 @@ describe("code TTL, leases, and parked wake gate", () => {
     expect(wakeBlockReason(false, false, "0")).toBe("asleep");
     expect(wakeBlockReason(false, false, null)).toBe("asleep");
     expect(wakeBlockReason(false, false, "1")).toBeNull();
+  });
+
+  it("defers background checkpoints during active UI traffic up to CHECKPOINT_MAX_DEFER_MS", () => {
+    const now = 10_000_000;
+    const staleSavedAt = now - CHECKPOINT_INTERVAL_MS - 1_000;
+    const recentSavedAt = now - CHECKPOINT_INTERVAL_MS + 1_000;
+    const activeUiAt = now - UI_ACTIVE_DEFER_MS + 5_000;
+    const pausedUiAt = now - UI_ACTIVE_DEFER_MS - 5_000;
+    const maxDeferredSavedAt = now - CHECKPOINT_MAX_DEFER_MS - 1_000;
+
+    // Clean, in-use, or inside CHECKPOINT_INTERVAL_MS never checkpoints.
+    expect(shouldCheckpoint(now, staleSavedAt, 0, false, false)).toBe(false);
+    expect(shouldCheckpoint(now, staleSavedAt, 0, true, true)).toBe(false);
+    expect(shouldCheckpoint(now, recentSavedAt, 0, false, true)).toBe(false);
+
+    // Defers while UI traffic occurred within UI_ACTIVE_DEFER_MS and unsaved <= CHECKPOINT_MAX_DEFER_MS.
+    expect(shouldCheckpoint(now, staleSavedAt, activeUiAt, false, true)).toBe(false);
+
+    // Runs once UI traffic pauses past UI_ACTIVE_DEFER_MS.
+    expect(shouldCheckpoint(now, staleSavedAt, pausedUiAt, false, true)).toBe(true);
+
+    // Runs when no UI traffic has been recorded.
+    expect(shouldCheckpoint(now, staleSavedAt, 0, false, true)).toBe(true);
+
+    // Forces checkpoint past CHECKPOINT_MAX_DEFER_MS even during active UI traffic.
+    expect(shouldCheckpoint(now, maxDeferredSavedAt, activeUiAt, false, true)).toBe(true);
   });
 });

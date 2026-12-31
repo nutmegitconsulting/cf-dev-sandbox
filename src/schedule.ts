@@ -19,6 +19,10 @@ export const LEASE_WARNING_MS = 10 * MINUTE;
 export const MAX_LEASE_HOURS = 10;
 /** A sandbox in use is saved at most this often, so a crash loses little. */
 export const CHECKPOINT_INTERVAL_MS = 15 * MINUTE;
+/** Defer background checkpoints while UI traffic happened within this window. */
+export const UI_ACTIVE_DEFER_MS = 2 * MINUTE;
+/** Force a background checkpoint once unsaved changes reach this age, even during active UI use. */
+export const CHECKPOINT_MAX_DEFER_MS = 60 * MINUTE;
 /** Backstop: the platform stops the instance if the checks themselves stop. Longer than a check. */
 export const INACTIVITY_TIMEOUT_MS = 5 * MINUTE;
 
@@ -172,6 +176,24 @@ export function leaseView(state: LeaseState, idleAnchor: number, idleLimitMs: nu
     warn: stopsAt !== null && now >= stopsAt - LEASE_WARNING_MS,
     due: stopsAt !== null && now >= stopsAt,
   };
+}
+
+export function shouldCheckpoint(
+  now: number,
+  savedAt: number,
+  lastUiTrafficAt: number,
+  inUse: boolean,
+  changed: boolean,
+): boolean {
+  if (inUse || !changed || now - savedAt <= CHECKPOINT_INTERVAL_MS) return false;
+  if (
+    lastUiTrafficAt > 0 &&
+    now - lastUiTrafficAt < UI_ACTIVE_DEFER_MS &&
+    now - savedAt <= CHECKPOINT_MAX_DEFER_MS
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /**

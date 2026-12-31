@@ -955,3 +955,172 @@ describe("agy --hub & Kanban outbound intercept", () => {
     expect(scriptAllowed).toContain('"$state_db" "1"');
   });
 });
+
+describe("DO restart recovery, lock deduplication, and deferred checkpoints", () => {
+  it("deduplicates concurrent ensureCodeServer() calls inside the exclusive lock", async () => {
+    const fake = fakeSandbox({ running: false, initialStorage: { antigravityAllowed: true } });
+    const reqs = [
+      fake.sandbox.fetch(
+        new Request("https://sandbox/?folder=/workspace", {
+          headers: { "X-Sandbox-Surface": "code", "X-Sandbox-May-Start": "1" },
+        }),
+      ),
+      fake.sandbox.fetch(
+        new Request("https://sandbox/static/a.js", {
+          headers: { "X-Sandbox-Surface": "code", "X-Sandbox-May-Start": "1" },
+        }),
+      ),
+      fake.sandbox.fetch(
+        new Request("https://sandbox/static/b.js", {
+          headers: { "X-Sandbox-Surface": "code", "X-Sandbox-May-Start": "1" },
+        }),
+      ),
+    ];
+    const results = await Promise.all(reqs);
+    expect(results.map((r) => r.status)).toEqual([200, 200, 200]);
+
+    const codeStartExecs = fake.execCalls.filter((argv) =>
+      (argv[2] ?? "").includes("/opt/code-server/bin/code-server"),
+    );
+    expect(codeStartExecs).toHaveLength(1);
+  });
+
+  it("fast-recovers proxyCode() after DO restart with zero execs and falls back safely on error", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    // Happy fast-path: DO restarted with container running & codeRunning=true, no config header change.
+    const fake = fakeSandbox({ running: true, initialStorage: { codeRunning: true } });
+    await fake.getBlocked();
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('"event":"do.resume"'));
+
+    const res = await fake.sandbox.fetch(
+      new Request("https://sandbox/proxy/33265/icons/js.svg", {
+        headers: { "X-Sandbox-Surface": "code", "X-Sandbox-May-Start": "0" },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(fake.execCalls).toHaveLength(0);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('"event":"code.fast_recover"'));
+
+    // Fallback on GET: first getTcpPort(3000).fetch throws -> ensureCodeServer(true) -> retry succeeds.
+    const retryFake = fakeSandbox({ running: true, initialStorage: { codeRunning: true } });
+    retryFake.portFetch
+      .mockRejectedValueOnce(new Error("connection refused"))
+      .mockResolvedValueOnce(new Response("recovered", { status: 200 }));
+    const retryRes = await retryFake.sandbox.fetch(
+      new Request("https://sandbox/static/main.js", {
+        headers: { "X-Sandbox-Surface": "code", "X-Sandbox-May-Start": "0" },
+      }),
+    );
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.text()).toBe("recovered");
+    expect(retryFake.portFetch).toHaveBeenCalledTimes(2);
+    expect(
+      retryFake.execCalls.filter((argv) => (argv[2] ?? "").includes("/opt/code-server/bin/code-server")),
+    ).toHaveLength(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"event":"code.fast_recover_failed"'));
+
+    // Non-idempotent POST must NOT auto-retry after fallback ensureCodeServer(true).
+    const postFake = fakeSandbox({ running: true, initialStorage: { codeRunning: true } });
+    postFake.portFetch.mockRejectedValueOnce(new Error("connection refused"));
+    const postRes = await postFake.sandbox.fetch(
+      new Request("https://sandbox/proxy/33265/rpc", {
+        method: "POST",
+        body: "{}",
+        headers: { "X-Sandbox-Surface": "code", "X-Sandbox-May-Start": "0" },
+      }),
+    );
+    expect(postRes.status).toBe(500);
+    expect(postFake.portFetch).toHaveBeenCalledTimes(1);
+    expect(
+      postFake.execCalls.filter((argv) => (argv[2] ?? "").includes("/opt/code-server/bin/code-server")),
+    ).toHaveLength(1);
+
+    log.mockRestore();
+    warn.mockRestore();
+  });
+
+  it("fast-recovers proxyAgyHub() after DO restart and returns 503 if relay port fails", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const fake = fakeSandbox({ running: true, initialStorage: { hubRunning: true } });
+    const res = await fake.sandbox.fetch(
+      new Request("https://agents.example.com/connect-websocket", {
+        headers: { "X-Sandbox-Surface": "agy-hub", "X-Sandbox-May-Start": "0" },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(fake.container.getTcpPort).toHaveBeenCalledWith(4401);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('"event":"hub.fast_recover"'));
+
+    const failing = fakeSandbox({ running: true, initialStorage: { hubRunning: true } });
+    failing.portFetch.mockRejectedValueOnce(new Error("relay down"));
+    const failRes = await failing.sandbox.fetch(
+      new Request("https://agents.example.com/connect-websocket", {
+        headers: { "X-Sandbox-Surface": "agy-hub", "X-Sandbox-May-Start": "0" },
+      }),
+    );
+    expect(failRes.status).toBe(503);
+    expect(await failRes.json()).toEqual({ state: "asleep" });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"event":"hub.fast_recover_failed"'));
+
+    log.mockRestore();
+    warn.mockRestore();
+  });
+
+  it("defers 15m checkpoint save() during active UI proxy traffic without mutating activity timestamps", async () => {
+    const now = Date.now();
+    const initialActivity = now - 5 * 60_000;
+    const savedAt = now - 20 * 60_000;
+    const fake = fakeSandbox({
+      running: true,
+      initialStorage: {
+        codeRunning: true,
+        lastActivity: initialActivity,
+        lastCodeActivity: initialActivity,
+        savedAt,
+      },
+    });
+
+    // Record in-memory proxy traffic without changing stored activity timestamps.
+    await fake.sandbox.fetch(
+      new Request("https://sandbox/static/app.js", {
+        headers: { "X-Sandbox-Surface": "code", "X-Sandbox-May-Start": "0" },
+      }),
+    );
+    expect(fake.storageMap.get("lastActivity")).toBe(initialActivity);
+    expect(fake.storageMap.get("lastCodeActivity")).toBe(initialActivity);
+
+    // Recent proxy traffic defers checkpoint save().
+    await fake.sandbox.alarm();
+    expect(fake.container.snapshotContainer).not.toHaveBeenCalled();
+
+    // Once proxy traffic and code activity are older than 2m, checkpoint save() runs.
+    (fake.sandbox as any).lastProxyTraffic = now - 3 * 60_000;
+    await fake.sandbox.alarm();
+    expect(fake.container.snapshotContainer).toHaveBeenCalledTimes(1);
+
+    // If unsaved changes exceed 60m, checkpoint save() runs even with active proxy traffic.
+    (fake.sandbox as any).lastProxyTraffic = Date.now();
+    fake.storageMap.set("savedAt", Date.now() - 65 * 60_000);
+    fake.storageMap.set("lastCodeActivity", Date.now() - 5 * 60_000);
+    await fake.sandbox.alarm();
+    expect(fake.container.snapshotContainer).toHaveBeenCalledTimes(2);
+  });
+
+  it("hardens state_needs_fix SQLite check with timeout=2.0 and locked/busy tolerance", async () => {
+    const fake = fakeSandbox({ running: false, initialStorage: { antigravityAllowed: true } });
+    await fake.sandbox.fetch(
+      new Request("https://sandbox/?folder=/workspace", {
+        headers: { "X-Sandbox-Surface": "code", "X-Sandbox-May-Start": "1" },
+      }),
+    );
+    const codeStartScript =
+      fake.execCalls.find((argv) => (argv[2] ?? "").includes("/opt/code-server/bin/code-server"))?.[2] ?? "";
+    expect(codeStartScript).toContain("timeout=2.0");
+    expect(codeStartScript).toContain("except sqlite3.OperationalError as e:");
+    expect(codeStartScript).toContain('"locked" in msg or "busy" in msg');
+  });
+});
