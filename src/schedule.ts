@@ -178,18 +178,36 @@ export function leaseView(state: LeaseState, idleAnchor: number, idleLimitMs: nu
   };
 }
 
+export function checkpointIntervalMs(value: string | undefined): number {
+  if (value === undefined || value.trim() === "") return CHECKPOINT_INTERVAL_MS;
+  const minutes = Number(value);
+  return Number.isFinite(minutes) && minutes > 0
+    ? Math.max(MINUTE, Math.floor(minutes * MINUTE))
+    : CHECKPOINT_INTERVAL_MS;
+}
+
+export function checkpointMaxDeferMs(value: string | undefined): number {
+  if (value === undefined || value.trim() === "") return CHECKPOINT_MAX_DEFER_MS;
+  const minutes = Number(value);
+  return Number.isFinite(minutes) && minutes > 0
+    ? Math.max(MINUTE, Math.floor(minutes * MINUTE))
+    : CHECKPOINT_MAX_DEFER_MS;
+}
+
 export function shouldCheckpoint(
   now: number,
   savedAt: number,
   lastUiTrafficAt: number,
   inUse: boolean,
   changed: boolean,
+  intervalMs = CHECKPOINT_INTERVAL_MS,
+  maxDeferMs = CHECKPOINT_MAX_DEFER_MS,
 ): boolean {
-  if (inUse || !changed || now - savedAt <= CHECKPOINT_INTERVAL_MS) return false;
+  if (inUse || !changed || now - savedAt <= intervalMs) return false;
   if (
     lastUiTrafficAt > 0 &&
     now - lastUiTrafficAt < UI_ACTIVE_DEFER_MS &&
-    now - savedAt <= CHECKPOINT_MAX_DEFER_MS
+    now - savedAt <= maxDeferMs
   ) {
     return false;
   }

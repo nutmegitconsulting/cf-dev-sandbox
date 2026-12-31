@@ -33,6 +33,8 @@ import {
   PTY_ACTIVITY_WRITE_MS,
   PTY_DEFAULT_CWD,
   clampTimeout,
+  checkpointIntervalMs,
+  checkpointMaxDeferMs,
   codeIdleLimitMs,
   decodeCapped,
   keepaliveDue,
@@ -80,6 +82,10 @@ export interface Env {
   HERMES_KANBAN_HOSTNAME?: string;
   /** Optional idle timeout in minutes when VS Code or agy --hub is active (default 60). */
   CODE_IDLE_MINUTES?: string;
+  /** Optional background checkpoint snapshot interval in minutes (default 15). */
+  CHECKPOINT_INTERVAL_MINUTES?: string;
+  /** Optional maximum checkpoint deferral in minutes during active UI use (default 60). */
+  CHECKPOINT_MAX_DEFER_MINUTES?: string;
   /** Optional public hostname for code-server (e.g. code-dev.hermes-test.app). */
   CODE_HOSTNAME?: string;
 }
@@ -959,7 +965,15 @@ export class DevSandbox extends DurableObject<Env> {
       const savedAt = s.savedAt ?? 0;
       const changed = activityAt > savedAt;
       const lastUiTrafficAt = uiRunning ? Math.max(this.lastProxyTraffic, lastCodeActivity) : 0;
-      const checkpoint = shouldCheckpoint(now, savedAt, lastUiTrafficAt, this.inUse(now), changed);
+      const checkpoint = shouldCheckpoint(
+        now,
+        savedAt,
+        lastUiTrafficAt,
+        this.inUse(now),
+        changed,
+        checkpointIntervalMs(this.env.CHECKPOINT_INTERVAL_MINUTES),
+        checkpointMaxDeferMs(this.env.CHECKPOINT_MAX_DEFER_MINUTES),
+      );
 
       // Active manual keep-awake lease holds off idle sleep (no hard session cap).
       if (s.leaseUntil && now < s.leaseUntil) {
