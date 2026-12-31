@@ -41,9 +41,7 @@
     // Intercepted HTTPS hostname for the private curated AI proxy (no public DNS required).
     "AI_PROXY_HOSTNAME": "cf-aig-proxy.dev",
     // Intercepted HTTPS hostname for the Hermes Kanban bridge (no public DNS required).
-    "HERMES_KANBAN_HOSTNAME": "hermes-kanban.dev",
-    // Dev-only: run regular background checkpoints every 5m to exercise mid-session snapshots.
-    "CHECKPOINT_INTERVAL_MINUTES": "5"
+    "HERMES_KANBAN_HOSTNAME": "hermes-kanban.dev"
   }
   // Optional secret SANDBOX_TOKEN: when set, every request needs `Authorization: Bearer <token>`.
   // Only for deployments that add a route; leave unset behind a service binding.
