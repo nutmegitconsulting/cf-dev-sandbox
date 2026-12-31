@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  CHECKPOINT_INTERVAL_MS,
   CODE_IDLE_LIMIT_MS,
   IDLE_LIMIT_MS,
   KEEPALIVE_AFTER_DAYS,
   LEASE_WARNING_MS,
   clampTimeout,
+  checkpointIntervalMs,
   codeIdleLimitMs,
   decodeCapped,
   keepaliveDue,
@@ -163,5 +165,14 @@ describe("code TTL, leases, and parked wake gate", () => {
     expect(wakeBlockReason(false, false, "0")).toBe("asleep");
     expect(wakeBlockReason(false, false, null)).toBe("asleep");
     expect(wakeBlockReason(false, false, "1")).toBeNull();
+  });
+
+  it("parses CHECKPOINT_INTERVAL_MINUTES with 15m default and 1m minimum clamp", () => {
+    expect(checkpointIntervalMs(undefined)).toBe(CHECKPOINT_INTERVAL_MS);
+    expect(checkpointIntervalMs("")).toBe(CHECKPOINT_INTERVAL_MS);
+    expect(checkpointIntervalMs("0")).toBe(CHECKPOINT_INTERVAL_MS);
+    expect(checkpointIntervalMs("bad")).toBe(CHECKPOINT_INTERVAL_MS);
+    expect(checkpointIntervalMs("5")).toBe(5 * 60_000);
+    expect(checkpointIntervalMs("0.5")).toBe(60_000);
   });
 });

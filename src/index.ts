@@ -33,6 +33,7 @@ import {
   PTY_ACTIVITY_WRITE_MS,
   PTY_DEFAULT_CWD,
   clampTimeout,
+  checkpointIntervalMs,
   codeIdleLimitMs,
   decodeCapped,
   keepaliveDue,
@@ -79,6 +80,8 @@ export interface Env {
   HERMES_KANBAN_HOSTNAME?: string;
   /** Optional idle timeout in minutes when VS Code or agy --hub is active (default 60). */
   CODE_IDLE_MINUTES?: string;
+  /** Optional background checkpoint snapshot interval in minutes (default 15). */
+  CHECKPOINT_INTERVAL_MINUTES?: string;
   /** Optional public hostname for code-server (e.g. code-dev.hermes-test.app). */
   CODE_HOSTNAME?: string;
 }
@@ -316,6 +319,8 @@ export class DevSandbox extends DurableObject<Env> {
   private ptyActivityWritten = 0;
   /** True once ensureCodeServer() has verified code-server & af-sandbox-ttl in this DO instance. */
   private codeEnsured = false;
+  /** True when code-server config headers changed or a fresh container booted. */
+  private codeConfigDirty = false;
   /** True once ensureAgyHub() has verified agy --hub & relay in this DO instance. */
   private hubEnsured = false;
   /** True while an idle or user-requested save+destroy sequence is in flight. */
@@ -345,6 +350,15 @@ export class DevSandbox extends DurableObject<Env> {
         await this.registerAiProxyIntercept();
         await this.registerKanbanIntercept();
         await this.registerSandboxControlIntercept();
+        const s = await this.state();
+        console.log(
+          JSON.stringify({
+            event: "do.resume",
+            codeRunning: Boolean(s.codeRunning),
+            hubRunning: Boolean(s.hubRunning),
+            parked: Boolean(s.parked),
+          }),
+        );
       });
     }
   }
@@ -605,6 +619,7 @@ export class DevSandbox extends DurableObject<Env> {
     });
     // A restore resets the snapshot's 30 days. With no snapshot, nothing is on disk worth saving yet.
     this.codeEnsured = false;
+    this.codeConfigDirty = false;
     this.hubEnsured = false;
     await this.ctx.storage.put(
       snapshotId
@@ -633,8 +648,9 @@ export class DevSandbox extends DurableObject<Env> {
    * Includes a one-time zero-data-loss in-place upgrade for older snapshots that
    * predate /opt/code-server (removing legacy openvscode-server files without touching /workspace).
    */
-  private async ensureCodeServer(): Promise<Container> {
+  private async ensureCodeServer(force = false): Promise<Container> {
     await this.exclusive(async () => {
+      if (!force && this.ctx.container?.running && this.codeEnsured && !this.codeConfigDirty) return;
       await this.boot();
       await this.ctx.storage.delete("keepaliveUntil");
       await this.ctx.storage.delete("parked");
@@ -726,7 +742,7 @@ export class DevSandbox extends DurableObject<Env> {
         `check_port() { node -e "require('net').connect(${CODE_PORT},'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))" 2>/dev/null; }`,
         `mkdir -p "${CODE_USER_DATA_DIR}/User/globalStorage"`,
         `state_db="${CODE_USER_DATA_DIR}/User/globalStorage/state.vscdb"`,
-        `state_needs_fix="$(python3 -c 'import json, os, sqlite3, sys; p, allow_agy = sys.argv[1], sys.argv[2] == "1";\nif not os.path.exists(p): print("1"); raise SystemExit(0)\ntry:\n  con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)\n  row = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("builtinChatExtensionEnablementMigration",)).fetchone()\n  mig = row[0].decode() if isinstance(row[0], bytes) else str(row[0]) if row else ""\n  drow = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("extensionsIdentifiers/disabled",)).fetchone()\n  con.close()\n  if mig != "true": print("1"); raise SystemExit(0)\n  arr = []\n  if drow:\n    raw = drow[0].decode() if isinstance(drow[0], bytes) else str(drow[0])\n    parsed = json.loads(raw)\n    if isinstance(parsed, list): arr = parsed\n  if any(isinstance(x, dict) and str(x.get("id", "")).lower() == "github.copilot-chat" for x in arr): print("1"); raise SystemExit(0)\n  has_agy_disabled = any(isinstance(x, dict) and str(x.get("id", "")).lower() == "google.google-antigravity" for x in arr)\n  if (not allow_agy and not has_agy_disabled) or (allow_agy and has_agy_disabled): print("1"); raise SystemExit(0)\n  print("0")\nexcept Exception:\n  print("1")' "$state_db" "${agyAllowed ? "1" : "0"}")"`,
+        `state_needs_fix="$(python3 -c 'import json, os, sqlite3, sys; p, allow_agy = sys.argv[1], sys.argv[2] == "1";\nif not os.path.exists(p): print("1"); raise SystemExit(0)\ntry:\n  con = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=2.0)\n  row = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("builtinChatExtensionEnablementMigration",)).fetchone()\n  mig = row[0].decode() if isinstance(row[0], bytes) else str(row[0]) if row else ""\n  drow = con.execute("SELECT value FROM ItemTable WHERE key = ?", ("extensionsIdentifiers/disabled",)).fetchone()\n  con.close()\n  if mig != "true": print("1"); raise SystemExit(0)\n  arr = []\n  if drow:\n    raw = drow[0].decode() if isinstance(drow[0], bytes) else str(drow[0])\n    parsed = json.loads(raw)\n    if isinstance(parsed, list): arr = parsed\n  if any(isinstance(x, dict) and str(x.get("id", "")).lower() == "github.copilot-chat" for x in arr): print("1"); raise SystemExit(0)\n  has_agy_disabled = any(isinstance(x, dict) and str(x.get("id", "")).lower() == "google.google-antigravity" for x in arr)\n  if (not allow_agy and not has_agy_disabled) or (allow_agy and has_agy_disabled): print("1"); raise SystemExit(0)\n  print("0")\nexcept sqlite3.OperationalError as e:\n  msg = str(e).lower()\n  print("0" if ("locked" in msg or "busy" in msg) else "1")\nexcept Exception:\n  print("1")' "$state_db" "${agyAllowed ? "1" : "0"}")"`,
         'code_env_needs_restart=0',
         `if check_port && code_has_env_prefix "VSCODE_PROXY_URI="; then code_env_needs_restart=1; fi`,
         ...(codeHost
@@ -770,6 +786,7 @@ export class DevSandbox extends DurableObject<Env> {
       const now = Date.now();
       const s = await this.state();
       this.codeEnsured = true;
+      this.codeConfigDirty = false;
       await this.ctx.storage.put({
         codeRunning: true,
         ...(s.lastActivity ? {} : { lastActivity: now }),
@@ -876,7 +893,7 @@ export class DevSandbox extends DurableObject<Env> {
     return token;
   }
 
-  private async save(): Promise<void> {
+  private async save(reason: "checkpoint" | "idle" | "user-stop" = "checkpoint"): Promise<void> {
     if (typeof this.container.exec === "function") {
       try {
         const stopProc = await this.container.exec([
@@ -892,6 +909,7 @@ export class DevSandbox extends DurableObject<Env> {
     const startedAt = Date.now();
     const snapshot = await this.container.snapshotContainer({ name: "dev-sandbox" });
     await this.ctx.storage.put({ snapshotId: snapshot.id, snapshotAnchor: startedAt, savedAt: startedAt });
+    console.log(JSON.stringify({ event: "save.ok", reason, durationMs: Date.now() - startedAt }));
   }
 
   /** Stopped with a snapshot: the next alarm is the keep-alive wake. */
@@ -940,13 +958,14 @@ export class DevSandbox extends DurableObject<Env> {
       const activityAt = uiRunning ? Math.max(lastCodeActivity, lastActivity) : lastActivity;
       const savedAt = s.savedAt ?? 0;
       const changed = activityAt > savedAt;
-      const checkpoint = !this.inUse(now) && changed && now - savedAt > CHECKPOINT_INTERVAL_MS;
+      const checkpointInterval = checkpointIntervalMs(this.env.CHECKPOINT_INTERVAL_MINUTES);
+      const checkpoint = !this.inUse(now) && changed && now - savedAt > checkpointInterval;
 
       // Active manual keep-awake lease holds off idle sleep (no hard session cap).
       if (s.leaseUntil && now < s.leaseUntil) {
         if (checkpoint) {
           try {
-            await this.save();
+            await this.save("checkpoint");
           } catch (err) {
             console.error(JSON.stringify({ event: "save.failed", error: String(err) }));
           }
@@ -967,7 +986,7 @@ export class DevSandbox extends DurableObject<Env> {
       try {
         if ((idle && changed) || checkpoint) {
           try {
-            await this.save();
+            await this.save(idle ? "idle" : "checkpoint");
           } catch (err) {
             // Keep the instance and try again at the next check.
             console.error(JSON.stringify({ event: "save.failed", error: String(err) }));
@@ -1044,6 +1063,7 @@ export class DevSandbox extends DurableObject<Env> {
       if (existingHost !== codeHostHeader) {
         await this.ctx.storage.put("codeHostname", codeHostHeader);
         this.codeEnsured = false;
+        this.codeConfigDirty = true;
       }
     }
 
@@ -1054,6 +1074,7 @@ export class DevSandbox extends DurableObject<Env> {
       if (existingAllowed !== allowed) {
         await this.ctx.storage.put("antigravityAllowed", allowed);
         this.codeEnsured = false;
+        this.codeConfigDirty = true;
       }
     }
 
@@ -1110,14 +1131,51 @@ export class DevSandbox extends DurableObject<Env> {
         503,
       );
     }
-    const container = running && s.codeRunning && this.codeEnsured ? this.container : await this.ensureCodeServer();
     const upstreamUrl = new URL(request.url);
     if (upstreamUrl.protocol === "https:") {
       upstreamUrl.protocol = "http:";
     }
+    const canRetry =
+      request.method === "GET" ||
+      request.method === "HEAD" ||
+      request.headers.get("upgrade")?.toLowerCase() === "websocket";
+
+    if (running && s.codeRunning && !this.codeEnsured && !this.codeConfigDirty) {
+      try {
+        const res = await this.container
+          .getTcpPort(CODE_PORT)
+          .fetch(new Request(upstreamUrl.toString(), request));
+        this.codeEnsured = true;
+        console.log(JSON.stringify({ event: "code.fast_recover" }));
+        return res;
+      } catch (err) {
+        console.warn(
+          JSON.stringify({
+            event: "code.fast_recover_failed",
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+        await this.ensureCodeServer(true);
+        if (!canRetry) throw err;
+        return await this.container
+          .getTcpPort(CODE_PORT)
+          .fetch(new Request(upstreamUrl.toString(), request));
+      }
+    }
+
+    const container =
+      running && s.codeRunning && this.codeEnsured && !this.codeConfigDirty
+        ? this.container
+        : await this.ensureCodeServer();
     try {
       return await container.getTcpPort(CODE_PORT).fetch(new Request(upstreamUrl.toString(), request));
     } catch (err) {
+      console.warn(
+        JSON.stringify({
+          event: "proxy.code_error",
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
       this.codeEnsured = false;
       throw err;
     }
@@ -1158,16 +1216,41 @@ export class DevSandbox extends DurableObject<Env> {
         503,
       );
     }
-    if (!s.hubRunning || !this.hubEnsured) {
+    if (!s.hubRunning) {
       return json({ state: "asleep" }, 503);
     }
     const upstreamUrl = new URL(request.url);
     if (upstreamUrl.protocol === "https:") {
       upstreamUrl.protocol = "http:";
     }
+    if (!this.hubEnsured) {
+      try {
+        const res = await this.container
+          .getTcpPort(AGY_RELAY_PORT)
+          .fetch(new Request(upstreamUrl.toString(), request));
+        this.hubEnsured = true;
+        console.log(JSON.stringify({ event: "hub.fast_recover" }));
+        return res;
+      } catch (err) {
+        this.hubEnsured = false;
+        console.warn(
+          JSON.stringify({
+            event: "hub.fast_recover_failed",
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+        return json({ state: "asleep" }, 503);
+      }
+    }
     try {
       return await this.container.getTcpPort(AGY_RELAY_PORT).fetch(new Request(upstreamUrl.toString(), request));
     } catch (err) {
+      console.warn(
+        JSON.stringify({
+          event: "proxy.hub_error",
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
       this.hubEnsured = false;
       throw err;
     }
@@ -1243,7 +1326,7 @@ export class DevSandbox extends DurableObject<Env> {
       this.stopping = true;
       try {
         if (this.container.running) {
-          await this.save();
+          await this.save("user-stop");
           this.closePtys("the sandbox was stopped");
           await this.container.destroy("user-stop");
         }
@@ -1264,7 +1347,7 @@ export class DevSandbox extends DurableObject<Env> {
     const now = Date.now();
     await this.ctx.storage.delete("parked");
     await this.ctx.storage.delete("parkedReason");
-    await this.ensureCodeServer();
+    await this.ensureCodeServer(true);
     await this.ctx.storage.put({ lastActivity: now, lastCodeActivity: now });
     const s = await this.state();
     return json({

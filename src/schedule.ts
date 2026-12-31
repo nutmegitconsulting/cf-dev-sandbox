@@ -174,6 +174,14 @@ export function leaseView(state: LeaseState, idleAnchor: number, idleLimitMs: nu
   };
 }
 
+export function checkpointIntervalMs(value: string | undefined): number {
+  if (value === undefined || value.trim() === "") return CHECKPOINT_INTERVAL_MS;
+  const minutes = Number(value);
+  return Number.isFinite(minutes) && minutes > 0
+    ? Math.max(MINUTE, Math.floor(minutes * MINUTE))
+    : CHECKPOINT_INTERVAL_MS;
+}
+
 /**
  * Anti-reconnect gate for VS Code requests:
  * - A parked container never wakes from HTTP/WS traffic (only explicit POST /code/wake).
