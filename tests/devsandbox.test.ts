@@ -956,7 +956,7 @@ describe("agy --hub & Kanban outbound intercept", () => {
   });
 });
 
-describe("DO restart recovery, lock deduplication, and deferred checkpoints", () => {
+describe("DO restart recovery and lock deduplication", () => {
   it("deduplicates concurrent ensureCodeServer() calls inside the exclusive lock", async () => {
     const fake = fakeSandbox({ running: false, initialStorage: { antigravityAllowed: true } });
     const reqs = [
@@ -1068,46 +1068,6 @@ describe("DO restart recovery, lock deduplication, and deferred checkpoints", ()
 
     log.mockRestore();
     warn.mockRestore();
-  });
-
-  it("defers 15m checkpoint save() during active UI proxy traffic without mutating activity timestamps", async () => {
-    const now = Date.now();
-    const initialActivity = now - 5 * 60_000;
-    const savedAt = now - 20 * 60_000;
-    const fake = fakeSandbox({
-      running: true,
-      initialStorage: {
-        codeRunning: true,
-        lastActivity: initialActivity,
-        lastCodeActivity: initialActivity,
-        savedAt,
-      },
-    });
-
-    // Record in-memory proxy traffic without changing stored activity timestamps.
-    await fake.sandbox.fetch(
-      new Request("https://sandbox/static/app.js", {
-        headers: { "X-Sandbox-Surface": "code", "X-Sandbox-May-Start": "0" },
-      }),
-    );
-    expect(fake.storageMap.get("lastActivity")).toBe(initialActivity);
-    expect(fake.storageMap.get("lastCodeActivity")).toBe(initialActivity);
-
-    // Recent proxy traffic defers checkpoint save().
-    await fake.sandbox.alarm();
-    expect(fake.container.snapshotContainer).not.toHaveBeenCalled();
-
-    // Once proxy traffic and code activity are older than 2m, checkpoint save() runs.
-    (fake.sandbox as any).lastProxyTraffic = now - 3 * 60_000;
-    await fake.sandbox.alarm();
-    expect(fake.container.snapshotContainer).toHaveBeenCalledTimes(1);
-
-    // If unsaved changes exceed 60m, checkpoint save() runs even with active proxy traffic.
-    (fake.sandbox as any).lastProxyTraffic = Date.now();
-    fake.storageMap.set("savedAt", Date.now() - 65 * 60_000);
-    fake.storageMap.set("lastCodeActivity", Date.now() - 5 * 60_000);
-    await fake.sandbox.alarm();
-    expect(fake.container.snapshotContainer).toHaveBeenCalledTimes(2);
   });
 
   it("hardens state_needs_fix SQLite check with timeout=2.0 and locked/busy tolerance", async () => {

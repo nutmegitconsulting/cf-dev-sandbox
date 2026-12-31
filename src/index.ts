@@ -34,7 +34,6 @@ import {
   PTY_DEFAULT_CWD,
   clampTimeout,
   checkpointIntervalMs,
-  checkpointMaxDeferMs,
   codeIdleLimitMs,
   decodeCapped,
   keepaliveDue,
@@ -45,7 +44,6 @@ import {
   ptyCwd,
   ptySize,
   sameSecret,
-  shouldCheckpoint,
   validKey,
   wakeBlockReason,
 } from "./schedule";
@@ -84,8 +82,6 @@ export interface Env {
   CODE_IDLE_MINUTES?: string;
   /** Optional background checkpoint snapshot interval in minutes (default 15). */
   CHECKPOINT_INTERVAL_MINUTES?: string;
-  /** Optional maximum checkpoint deferral in minutes during active UI use (default 60). */
-  CHECKPOINT_MAX_DEFER_MINUTES?: string;
   /** Optional public hostname for code-server (e.g. code-dev.hermes-test.app). */
   CODE_HOSTNAME?: string;
 }
@@ -325,8 +321,6 @@ export class DevSandbox extends DurableObject<Env> {
   private codeEnsured = false;
   /** True when code-server config headers changed or a fresh container booted. */
   private codeConfigDirty = false;
-  /** In-memory timestamp of the most recent code-server or agy-hub proxy request (never persisted). */
-  private lastProxyTraffic = 0;
   /** True once ensureAgyHub() has verified agy --hub & relay in this DO instance. */
   private hubEnsured = false;
   /** True while an idle or user-requested save+destroy sequence is in flight. */
@@ -964,16 +958,8 @@ export class DevSandbox extends DurableObject<Env> {
       const activityAt = uiRunning ? Math.max(lastCodeActivity, lastActivity) : lastActivity;
       const savedAt = s.savedAt ?? 0;
       const changed = activityAt > savedAt;
-      const lastUiTrafficAt = uiRunning ? Math.max(this.lastProxyTraffic, lastCodeActivity) : 0;
-      const checkpoint = shouldCheckpoint(
-        now,
-        savedAt,
-        lastUiTrafficAt,
-        this.inUse(now),
-        changed,
-        checkpointIntervalMs(this.env.CHECKPOINT_INTERVAL_MINUTES),
-        checkpointMaxDeferMs(this.env.CHECKPOINT_MAX_DEFER_MINUTES),
-      );
+      const checkpointInterval = checkpointIntervalMs(this.env.CHECKPOINT_INTERVAL_MINUTES);
+      const checkpoint = !this.inUse(now) && changed && now - savedAt > checkpointInterval;
 
       // Active manual keep-awake lease holds off idle sleep (no hard session cap).
       if (s.leaseUntil && now < s.leaseUntil) {
@@ -1133,7 +1119,6 @@ export class DevSandbox extends DurableObject<Env> {
   }
 
   private async proxyCode(request: Request): Promise<Response> {
-    this.lastProxyTraffic = Date.now();
     const running = this.ctx.container?.running ?? false;
     const s = await this.state();
     const blocked = wakeBlockReason(running, Boolean(s.parked), request.headers.get("X-Sandbox-May-Start"));
@@ -1219,7 +1204,6 @@ export class DevSandbox extends DurableObject<Env> {
   }
 
   private async proxyAgyHub(request: Request): Promise<Response> {
-    this.lastProxyTraffic = Date.now();
     const running = this.ctx.container?.running ?? false;
     const s = await this.state();
     const blocked = wakeBlockReason(running, Boolean(s.parked), request.headers.get("X-Sandbox-May-Start"));
